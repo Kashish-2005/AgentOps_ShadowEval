@@ -8,9 +8,14 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import AsyncGenerator
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, status , Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from fastapi.security import APIKeyHeader
+from fastapi import Security, Depends
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 from pydantic import BaseModel, Field
 from prometheus_client import (
     Histogram, Counter, Gauge,
@@ -82,6 +87,25 @@ app = FastAPI(
     lifespan=lifespan,
     docs_url="/docs",
 )
+limiter = Limiter(key_func=get_remote_address)
+app.state.limiter = limiter
+app.add_exception_handler(
+    RateLimitExceeded,
+    _rate_limit_exceeded_handler,
+)
+api_key_header = APIKeyHeader(
+    name="X-Admin-Key",
+    auto_error=False,
+)
+
+async def verify_admin_key(
+    key: str | None = Security(api_key_header),
+) -> None:
+    if key != settings.ADMIN_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or missing admin key",
+        )
 
 app.add_middleware(RequestIDMiddleware)
 app.add_middleware(
@@ -159,23 +183,24 @@ async def list_all_personas() -> list[dict]:
 
 
 @app.post("/api/v1/evaluate", response_model=RunResult)
-async def evaluate_agent(request: EvaluateRequest) -> RunResult:
+@limiter.limit("10/minute")
+async def evaluate_agent(request: Request , body: EvaluateRequest) -> RunResult:
     """
     Run a single persona evaluation.
     Validates persona, runs simulation, saves to DB, updates Prometheus.
     """
     try:
-        persona_profile = get_persona(request.persona_name)
+        persona_profile = get_persona(body.persona_name)
     except ValueError:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Persona '{request.persona_name}' not found. "
+            detail=f"Persona '{body.persona_name}' not found. "
                    f"Available: {list(PERSONAS.keys())}",
         )
 
     active_evaluations.inc()
     try:
-        semaphore = asyncio.Semaphore(request.concurrency_limit)
+        semaphore = asyncio.Semaphore(body.concurrency_limit)
         result = await run_persona(persona_profile, semaphore)
         _update_metrics(result)
 
@@ -206,25 +231,26 @@ async def evaluate_agent(request: EvaluateRequest) -> RunResult:
 
 
 @app.post("/api/v1/evaluate/batch")
-async def evaluate_batch(request: BatchEvaluateRequest) -> list[RunResult]:
+@limiter.limit("2/minute")
+async def evaluate_batch(request: Request, body: BatchEvaluateRequest) -> list[RunResult]:
     """
     Run evaluations for multiple personas concurrently.
     """
     # Validate all persona names first
-    invalid = [n for n in request.persona_names if n not in PERSONAS]
+    invalid = [n for n in body.persona_names if n not in PERSONAS]
     if invalid:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Unknown personas: {invalid}. Available: {list(PERSONAS.keys())}",
         )
 
-    personas_subset = {k: v for k, v in PERSONAS.items() if k in request.persona_names}
+    personas_subset = {k: v for k, v in PERSONAS.items() if k in body.persona_names}
 
-    active_evaluations.inc(len(request.persona_names))
+    active_evaluations.inc(len(body.persona_names))
     try:
         results = await run_all_personas(
             personas=personas_subset,
-            concurrency_limit=request.concurrency_limit,
+            concurrency_limit=body.concurrency_limit,
         )
 
         # Save all to DB — non-fatal if any fail
@@ -251,20 +277,21 @@ async def evaluate_batch(request: BatchEvaluateRequest) -> list[RunResult]:
             detail="Internal server error during batch evaluation.",
         )
     finally:
-        active_evaluations.dec(len(request.persona_names))
+        active_evaluations.dec(len(body.persona_names))
 
 @app.post("/api/v1/evaluate/custom", response_model=RunResult)
-async def evaluate_custom_prompt(request: CustomEvalRequest) -> RunResult:
+@limiter.limit("5/minute")
+async def evaluate_custom_prompt(request: Request, body: CustomEvalRequest) -> RunResult:
     """
     Run a real user-submitted prompt through the evaluation pipeline.
     Forces a real query_llm call with the user's exact text.
     """
     try:
-        persona_profile = get_persona(request.persona_name)
+        persona_profile = get_persona(body.persona_name)
     except ValueError:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Persona '{request.persona_name}' not found. "
+            detail=f"Persona '{body.persona_name}' not found. "
                    f"Available: {list(PERSONAS.keys())}",
         )
 
@@ -274,7 +301,7 @@ async def evaluate_custom_prompt(request: CustomEvalRequest) -> RunResult:
         result = await run_persona(
             persona_profile,
             semaphore,
-            custom_prompt=request.prompt,
+            custom_prompt=body.prompt,
         )
         _update_metrics(result)
 
@@ -347,7 +374,10 @@ async def get_dashboard_stats() -> dict:
 
 
 @app.delete("/api/v1/history/{record_id}")
-async def delete_record(record_id: int) -> dict[str, bool]:
+async def delete_record(
+    record_id: int,
+    _: None = Depends(verify_admin_key),
+) -> dict[str, bool]:
     """
     Delete a single evaluation record by ID.
     Returns {"deleted": true} if found and removed, {"deleted": false} if not found.

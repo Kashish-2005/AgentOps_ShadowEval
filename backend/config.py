@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     USE_REAL_LLM: bool = False
     HUGGINGFACE_API_KEY: str = ""
     HUGGINGFACE_MODEL: str = "facebook/bart-large-cnn"
+
+    ADMIN_API_KEY: str = "change-this-in-production"
     
     @property
     def is_production(self) -> bool:
