@@ -29,8 +29,11 @@ class ApiClient {
     options?: RequestInit
   ): Promise<T> {
     const response = await fetch(`${BASE_URL}${endpoint}`, {
-      headers: { "Content-Type": "application/json" },
       ...options,
+      headers: {
+        "Content-Type": "application/json",
+        ...(options?.headers ?? {}),
+      },
     });
     if (!response.ok) {
       const body = await response
@@ -91,6 +94,10 @@ class ApiClient {
   async deleteEvaluation(id: number): Promise<{ deleted: boolean }> {
     return this.request<{ deleted: boolean }>(`/api/v1/history/${id}`, {
       method: "DELETE",
+      headers: {
+      "Content-Type": "application/json",
+      "X-Admin-Key": import.meta.env.VITE_ADMIN_API_KEY,
+    },
     });
   }
 
