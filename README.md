@@ -243,8 +243,22 @@ volume. Environment variables managed through Railway's dashboard including
 **Frontend** deployed on Vercel with automatic deploys on every push to main.
 `VITE_API_BASE_URL` points to the Railway backend URL.
 
-**CI/CD** via GitHub Actions runs backend pytest suite, TypeScript type
-checking, and a Docker smoke test on every push to main and every pull request.
+**CI/CD** via GitHub Actions runs on every push to main and every pull request:
+
+- `backend-test` — pytest suite with coverage upload
+- `frontend-typecheck` — `tsc --noEmit`
+- `backend-audit` — `pip-audit` against `backend/requirements.txt` (hard-fail)
+- `frontend-audit` — `npm audit --audit-level=high` (hard-fail)
+- `docker-smoke-test` — build both images, boot via compose, verify backend `/health` and the SPA serves `<!doctype html>`
+- `codeql` — security-and-quality queries across Python + TS, weekly re-scan
+
+**Container hardening**
+
+- Both images are multi-stage with no build toolchain in the runtime layer
+- Backend runs as `appuser` (UID 1001), `python:3.11-slim`, healthcheck via Python stdlib (no curl in runtime)
+- Frontend runs under `nginxinc/nginx-unprivileged` (UID 101, port 8080, no root needed)
+- Compose services use `read_only: true`, `cap_drop: [ALL]`, `security_opt: no-new-privileges`, with scoped tmpfs for /tmp and nginx cache dirs
+- `.dockerignore` in both packages keeps `.env`, `node_modules`, `tests/`, `.git/`, and database files out of the build context
 
 ---
 
