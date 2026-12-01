@@ -71,3 +71,65 @@ export interface ToastItem {
   type: ToastType;
   duration: number;
 }
+
+export interface CanaryBaseline {
+  persona_key: string;
+  sample_size: number;
+  efficiency_median: number;
+  efficiency_p25: number;
+  latency_median_ms: number;
+  loop_rate: number;
+  reliable: boolean;
+}
+
+export interface CanaryResultEntry {
+  run_id: string;
+  persona_key: string;
+  persona_display_name: string;
+  efficiency_score: number;
+  latency_ms: number;
+  hallucination_risk: string;
+  loop_detected: boolean;
+  timestamp: string;
+  regressed: boolean;
+  reasons: string[];
+  baseline: CanaryBaseline | null;
+}
+
+export interface CanaryStatus {
+  enabled: boolean;
+  interval_minutes: number;
+  personas: string[];
+  webhook_configured: boolean;
+  running: boolean;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  last_results: CanaryResultEntry[];
+}
+
+export type LiveEventType =
+  | "hello"
+  | "run.started"
+  | "tool.called"
+  | "tool.result"
+  | "run.completed"
+  | "run.failed";
+
+export interface LiveEvent {
+  type: LiveEventType;
+  run_id?: string;
+  persona_key?: string;
+  persona_display_name?: string;
+  tool_name?: string;
+  status?: "success" | "error";
+  execution_time_ms?: number;
+  efficiency_score?: number;
+  hallucination_risk?: string;
+  loop_detected?: boolean;
+  latency_ms?: number;
+  error?: string;
+  payload_preview?: string;
+  timestamp: string;
+  // client-only — attached when the event lands in the UI so React keys stay stable
+  _key?: string;
+}

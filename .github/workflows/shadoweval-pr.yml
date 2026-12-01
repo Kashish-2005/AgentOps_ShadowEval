@@ -1,0 +1,88 @@
+name: ShadowEval PR check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  pull-requests: write
+  contents: read
+
+concurrency:
+  group: shadoweval-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    if: ${{ vars.SHADOWEVAL_API_URL != '' }}
+    env:
+      SHADOWEVAL_API_URL: ${{ vars.SHADOWEVAL_API_URL }}
+      SHADOWEVAL_PERSONAS: ${{ vars.SHADOWEVAL_PERSONAS || 'power_user,skeptical_auditor' }}
+      SHADOWEVAL_FAIL_ON_REGRESSION: ${{ vars.SHADOWEVAL_FAIL_ON_REGRESSION || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run persona evaluation
+        id: eval
+        run: |
+          set +e
+          FAIL_FLAG=""
+          if [ "${SHADOWEVAL_FAIL_ON_REGRESSION}" = "true" ]; then
+            FAIL_FLAG="--fail-on-regression"
+          fi
+          python scripts/pr_eval.py \
+            --api-url "${SHADOWEVAL_API_URL}" \
+            --personas "${SHADOWEVAL_PERSONAS}" \
+            --markdown-out shadoweval-comment.md \
+            ${FAIL_FLAG}
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Upload comment body as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadoweval-comment
+          path: shadoweval-comment.md
+          if-no-files-found: ignore
+
+      - name: Post or update PR comment
+        if: always() && hashFiles('shadoweval-comment.md') != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- shadoweval-pr -->';
+            const body = fs.readFileSync('shadoweval-comment.md', 'utf8');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            if (!issue_number) {
+              core.info('No PR number in context; skipping comment.');
+              return;
+            }
+            const existing = await github.paginate(
+              github.rest.issues.listComments,
+              { owner, repo, issue_number, per_page: 100 }
+            );
+            const prior = existing.find(c => c.body && c.body.includes(marker));
+            if (prior) {
+              await github.rest.issues.updateComment({
+                owner, repo, comment_id: prior.id, body,
+              });
+              core.info(`Updated existing comment ${prior.id}.`);
+            } else {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number, body,
+              });
+              core.info('Created new comment.');
+            }
+
+      - name: Fail job on regression
+        if: steps.eval.outputs.exit_code == '1'
+        run: |
+          echo "ShadowEval reported a regression. See the PR comment for details."
+          exit 1

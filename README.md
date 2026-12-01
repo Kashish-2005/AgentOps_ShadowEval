@@ -248,6 +248,25 @@ checking, and a Docker smoke test on every push to main and every pull request.
 
 ---
 
+## PR Evaluation Gate
+
+Every pull request runs a persona evaluation against the deployed backend and
+posts a markdown table as a PR comment (score vs rolling baseline, latency,
+hallucination risk, verdict). On a hard regression the check fails.
+
+Set the following in **Repository settings → Secrets and variables → Actions**:
+
+- `vars.SHADOWEVAL_API_URL` — URL of the deployed backend (e.g. the Railway URL).
+- `vars.SHADOWEVAL_PERSONAS` — optional, comma-separated. Defaults to
+  `power_user,skeptical_auditor`.
+- `vars.SHADOWEVAL_FAIL_ON_REGRESSION` — set to `true` to block merges on
+  regression. Defaults to `false` (report-only).
+
+Workflow: [`.github/workflows/shadoweval-pr.yml`](.github/workflows/shadoweval-pr.yml).
+CLI (stdlib-only Python): [`scripts/pr_eval.py`](scripts/pr_eval.py).
+
+---
+
 ## Screenshots
 
 ### Dashboard

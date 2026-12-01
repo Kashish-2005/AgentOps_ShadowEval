@@ -12,8 +12,9 @@ import logging
 import time
 from typing import Any, Literal, Callable, Awaitable
 from pydantic import BaseModel
-import os
 import aiohttp
+
+from config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -169,7 +170,7 @@ async def query_llm_inference(payload: dict[str, Any]) -> ToolResult:
         )
 
     max_length = payload.get("max_length", 100)
-    use_real_llm = os.getenv("USE_REAL_LLM", "False").lower() == "true"
+    use_real_llm = settings.USE_REAL_LLM
     logger.info(f"query_llm_inference called — USE_REAL_LLM={use_real_llm}")
 
     # --- Mock mode ---
@@ -188,8 +189,8 @@ async def query_llm_inference(payload: dict[str, Any]) -> ToolResult:
         )
 
     # --- Real mode ---
-    api_key = os.getenv("HUGGINGFACE_API_KEY", "")
-    model = os.getenv("HUGGINGFACE_MODEL", "google/flan-t5-base")
+    api_key = settings.HUGGINGFACE_API_KEY
+    model = settings.HUGGINGFACE_MODEL
     url = f"https://router.huggingface.co/hf-inference/models/{model}"
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 

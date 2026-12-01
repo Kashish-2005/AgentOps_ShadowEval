@@ -4,11 +4,13 @@ Project: AgentOps-ShadowEval
 """
 
 import asyncio
+import hashlib
+import hmac
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import AsyncGenerator
 
-from fastapi import FastAPI, HTTPException, status , Request
+from fastapi import FastAPI, HTTPException, status , Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import APIKeyHeader
@@ -16,6 +18,7 @@ from fastapi import Security, Depends
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
+from starlette.middleware.base import BaseHTTPMiddleware
 from pydantic import BaseModel, Field
 from prometheus_client import (
     Histogram, Counter, Gauge,
@@ -26,6 +29,8 @@ from config import settings
 from personas import PERSONAS, get_persona, list_personas
 from traffic_engine import run_persona, run_all_personas, RunResult
 from logging_config import setup_logging, get_logger, RequestIDMiddleware
+from events import broadcaster
+from canary import canary_runner, compute_baseline, Baseline, CanaryStatus, CanaryResult
 from database import (
     init_db,
     insert_evaluation,
@@ -33,6 +38,7 @@ from database import (
     get_evaluations_by_persona,
     delete_evaluation,
     get_stats,
+    get_db,
     EvaluationRecord,
 )
 
@@ -63,19 +69,40 @@ logger = get_logger(__name__)
 
 # ── Lifespan ────────────────────────────────────────────────────────────────
 
+DEFAULT_ADMIN_KEY_SENTINEL = "change-this-in-production"
+
+
+def _refuse_default_admin_key_in_prod() -> None:
+    """Hard-fail if we're about to start in production with the placeholder key."""
+    if settings.is_production and settings.ADMIN_API_KEY == DEFAULT_ADMIN_KEY_SENTINEL:
+        raise RuntimeError(
+            "ADMIN_API_KEY is still the placeholder value in a production "
+            "environment. Set a strong random value before starting the app."
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     setup_logging(
         level=settings.LOG_LEVEL,
         json_format=settings.is_production,
     )
+    _refuse_default_admin_key_in_prod()
     try:
         await init_db()
     except Exception as e:
         logger.critical(f"Database initialization failed: {e}")
         raise
     logger.info(f"AgentOps-ShadowEval started. Personas: {list(PERSONAS.keys())}")
+    try:
+        canary_runner.start()
+    except Exception as e:
+        logger.error(f"Canary scheduler failed to start: {e}")
     yield
+    try:
+        canary_runner.stop()
+    except Exception as e:
+        logger.warning(f"Canary scheduler shutdown error: {e}")
     logger.info("Shutdown complete.")
 
 
@@ -85,7 +112,9 @@ app = FastAPI(
     title="AgentOps-ShadowEval API",
     version="1.0.0",
     lifespan=lifespan,
-    docs_url="/docs",
+    docs_url=None if settings.is_production else "/docs",
+    redoc_url=None if settings.is_production else "/redoc",
+    openapi_url=None if settings.is_production else "/openapi.json",
 )
 limiter = Limiter(key_func=get_remote_address)
 app.state.limiter = limiter
@@ -98,22 +127,73 @@ api_key_header = APIKeyHeader(
     auto_error=False,
 )
 
+
+def _admin_key_matches(provided: str | None) -> bool:
+    """Timing-safe comparison of a provided admin key against the configured one.
+
+    Both inputs are hashed first so the comparison runs in constant time even
+    when the keys differ in length (``hmac.compare_digest`` is only
+    constant-time for equal-length buffers).
+    """
+    if not provided:
+        return False
+    expected = settings.ADMIN_API_KEY
+    if not expected:
+        return False
+    a = hashlib.sha256(provided.encode("utf-8")).digest()
+    b = hashlib.sha256(expected.encode("utf-8")).digest()
+    return hmac.compare_digest(a, b)
+
+
 async def verify_admin_key(
     key: str | None = Security(api_key_header),
 ) -> None:
-    if key != settings.ADMIN_API_KEY:
+    if not _admin_key_matches(key):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid or missing admin key",
         )
 
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """Attaches a conservative set of security headers to every response."""
+
+    async def dispatch(self, request, call_next):  # type: ignore[override]
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Permissions-Policy",
+            "camera=(), microphone=(), geolocation=(), interest-cohort=()",
+        )
+        if settings.is_production:
+            response.headers.setdefault(
+                "Strict-Transport-Security",
+                "max-age=31536000; includeSubDomains",
+            )
+        return response
+
+
+_CORS_ALLOWED_METHODS = ["GET", "POST", "DELETE", "OPTIONS"]
+_CORS_ALLOWED_HEADERS = [
+    "Content-Type",
+    "Accept",
+    "Authorization",
+    "X-Admin-Key",
+    "X-Request-ID",
+]
+
+app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(RequestIDMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=_CORS_ALLOWED_METHODS,
+    allow_headers=_CORS_ALLOWED_HEADERS,
+    expose_headers=["X-Request-ID"],
+    max_age=600,
 )
 
 
@@ -137,6 +217,7 @@ class CustomEvalRequest(BaseModel):
 
 def _run_result_to_record(result: RunResult) -> EvaluationRecord:
     """Convert a RunResult into an EvaluationRecord for DB insertion."""
+    hallucination_risk = result.evaluation.hallucination_risk
     return EvaluationRecord(
         persona=result.persona_name,
         persona_display_name=result.persona_display_name,
@@ -144,9 +225,11 @@ def _run_result_to_record(result: RunResult) -> EvaluationRecord:
         tokens=result.simulated_token_count,
         efficiency_score=result.evaluation.efficiency_score,
         loop_detected=result.loop_detected,
-        risk=result.evaluation.hallucination_risk.value
-            if hasattr(result.evaluation.hallucination_risk, "value")
-            else str(result.evaluation.hallucination_risk),
+        hallucination_risk=(
+            hallucination_risk.value
+            if hasattr(hallucination_risk, "value")
+            else str(hallucination_risk)
+        ),
         task_completed=result.evaluation.task_completed,
         success_rate=result.evaluation.success_rate,
         tool_sequence=result.tool_sequence,
@@ -167,9 +250,22 @@ def _update_metrics(result: RunResult) -> None:
 
 @app.get("/health")
 async def health_check() -> dict[str, str]:
-    """Health check — returns status and UTC timestamp."""
+    """
+    Health check — returns status, UTC timestamp, and verifies DB connectivity.
+    """
+    db_status = "ok"
+    try:
+        async with get_db() as db:
+            async with db.execute("SELECT 1") as cur:
+                await cur.fetchone()
+    except Exception as e:
+        db_status = f"error: {type(e).__name__}"
+        logger.error(f"Health check DB probe failed: {e}")
+
+    overall = "ok" if db_status == "ok" else "degraded"
     return {
-        "status": "ok",
+        "status": overall,
+        "db": db_status,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "version": settings.APP_VERSION,
         "environment": settings.APP_ENV,
@@ -201,7 +297,11 @@ async def evaluate_agent(request: Request , body: EvaluateRequest) -> RunResult:
     active_evaluations.inc()
     try:
         semaphore = asyncio.Semaphore(body.concurrency_limit)
-        result = await run_persona(persona_profile, semaphore)
+        result = await run_persona(
+            persona_profile,
+            semaphore,
+            persona_key=body.persona_name,
+        )
         _update_metrics(result)
 
         # Save to DB
@@ -302,6 +402,7 @@ async def evaluate_custom_prompt(request: Request, body: CustomEvalRequest) -> R
             persona_profile,
             semaphore,
             custom_prompt=body.prompt,
+            persona_key=body.persona_name,
         )
         _update_metrics(result)
 
@@ -404,4 +505,61 @@ async def metrics() -> Response:
         content=generate_latest(),
         media_type=CONTENT_TYPE_LATEST,
     )
+
+
+@app.get("/api/v1/canary/status", response_model=CanaryStatus)
+async def canary_status() -> CanaryStatus:
+    """Return the current canary scheduler state and last results."""
+    return canary_runner.status()
+
+
+@app.get("/api/v1/canary/baseline/{persona_key}", response_model=Baseline)
+async def canary_baseline(persona_key: str) -> Baseline:
+    """Compute and return the rolling baseline for one persona."""
+    if persona_key not in PERSONAS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Persona '{persona_key}' not found.",
+        )
+    return await compute_baseline(persona_key)
+
+
+@app.post("/api/v1/canary/run", response_model=list[CanaryResult])
+async def canary_run_now(
+    _: None = Depends(verify_admin_key),
+) -> list[CanaryResult]:
+    """Fire the canary pass immediately. Admin-protected."""
+    return await canary_runner.run_once()
+
+
+@app.websocket("/ws/live")
+async def live_feed(ws: WebSocket) -> None:
+    """
+    Streams agent trajectory events in real time.
+
+    Protocol:
+        - Server sends one JSON object per event (see events.LiveEvent).
+        - A hello frame is sent on connect so clients know the stream is live.
+        - Client messages are ignored; close the socket to unsubscribe.
+    """
+    await ws.accept()
+    queue = await broadcaster.subscribe()
+
+    try:
+        await ws.send_json(
+            {
+                "type": "hello",
+                "subscribers": broadcaster.subscriber_count,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        while True:
+            event = await queue.get()
+            await ws.send_json(event.model_dump(mode="json"))
+    except WebSocketDisconnect:
+        logger.info("Live-feed client disconnected")
+    except Exception as e:
+        logger.warning(f"Live-feed socket error: {type(e).__name__}: {e}")
+    finally:
+        await broadcaster.unsubscribe(queue)
 

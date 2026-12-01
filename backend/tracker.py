@@ -13,6 +13,8 @@ from typing import Any, Literal, Callable, Awaitable
 
 from pydantic import BaseModel, Field
 
+from events import emit_tool_called, emit_tool_result
+
 
 class ToolInvocationLog(BaseModel):
     """
@@ -45,14 +47,17 @@ class TrajectoryTracker:
     potential execution anomalies.
     """
 
-    def __init__(self, loop_threshold: int = 4) -> None:
+    def __init__(self, loop_threshold: int = 4, run_id: str | None = None) -> None:
         """
         Initializes the tracker with a specific threshold for loop detection.
 
         Args:
             loop_threshold: Maximum number of times a single tool can be called.
+            run_id: Optional correlation id so tool events can be attributed to
+                a specific persona run on the live feed.
         """
         self.loop_threshold = loop_threshold
+        self.run_id = run_id
         self.logs: list[ToolInvocationLog] = []
         self._call_counts: dict[str, int] = {}
 
@@ -106,30 +111,40 @@ class TrajectoryTracker:
 async def tracked_tool_call(
     tracker: TrajectoryTracker,
     tool_fn: Callable[[dict[str, Any]], Awaitable[Any]],
-    payload: dict[str, Any]
+    payload: dict[str, Any],
+    tool_name_hint: str | None = None,
 ) -> Any:
     """
-    Executes a tool, records its metadata to the provided tracker,
-    and returns the result.
+    Executes a tool, records its metadata to the provided tracker, emits
+    live-feed events, and returns the result.
 
     Args:
         tracker: The TrajectoryTracker instance to log the call.
         tool_fn: The asynchronous tool function to execute.
         payload: The input dictionary for the tool.
-
-    Returns:
-        The result object from the tool execution.
+        tool_name_hint: Caller-known tool name used for the `tool.called`
+            event so the UI sees it before execution finishes.
     """
+    if tracker.run_id and tool_name_hint:
+        await emit_tool_called(tracker.run_id, tool_name_hint, payload)
+
     # Execute the tool
     result = await tool_fn(payload)
 
-    # Prepare the log entry
-    # Note: Assumes tool_fn returns a ToolResult-like object (per tools.py)
+    tool_name = getattr(result, "tool_name", tool_name_hint or "unknown")
+    execution_time_ms = float(getattr(result, "execution_time_ms", 0.0))
+    status = getattr(result, "status", "error")
+
+    if tracker.run_id:
+        await emit_tool_result(
+            tracker.run_id, tool_name, status, execution_time_ms
+        )
+
     log = ToolInvocationLog(
-        tool_name=getattr(result, "tool_name", "unknown"),
+        tool_name=tool_name,
         input_payload=payload,
-        execution_time_ms=getattr(result, "execution_time_ms", 0.0),
-        response_status=getattr(result, "status", "error"),
+        execution_time_ms=execution_time_ms,
+        response_status=status,
     )
 
     # Record to tracker (may raise InfiniteLoopError)

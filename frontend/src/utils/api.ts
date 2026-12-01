@@ -3,9 +3,36 @@ import type {
   RunResult,
   EvaluationRecord,
   DashboardStats,
+  CanaryStatus,
+  CanaryResultEntry,
 } from "../types";
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
+const ADMIN_KEY_STORAGE = "shadoweval.adminKey";
+
+export function getAdminKey(): string | null {
+  try {
+    return sessionStorage.getItem(ADMIN_KEY_STORAGE);
+  } catch {
+    return null;
+  }
+}
+
+export function setAdminKey(key: string): void {
+  try {
+    sessionStorage.setItem(ADMIN_KEY_STORAGE, key);
+  } catch {
+    // sessionStorage can be unavailable in some privacy modes; ignore.
+  }
+}
+
+export function clearAdminKey(): void {
+  try {
+    sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+  } catch {
+    // no-op
+  }
+}
 
 export class ApiError extends Error {
   public readonly status: number;
@@ -92,12 +119,19 @@ class ApiClient {
   }
 
   async deleteEvaluation(id: number): Promise<{ deleted: boolean }> {
+    const adminKey = getAdminKey();
+    if (!adminKey) {
+      throw new ApiError(
+        401,
+        `/api/v1/history/${id}`,
+        "Admin key required. Open the admin panel to set it."
+      );
+    }
     return this.request<{ deleted: boolean }>(`/api/v1/history/${id}`, {
       method: "DELETE",
       headers: {
-      "Content-Type": "application/json",
-      "X-Admin-Key": import.meta.env.VITE_ADMIN_API_KEY,
-    },
+        "X-Admin-Key": adminKey,
+      },
     });
   }
 
@@ -108,6 +142,25 @@ class ApiClient {
     } catch {
       return false;
     }
+  }
+
+  async getCanaryStatus(): Promise<CanaryStatus> {
+    return this.request<CanaryStatus>("/api/v1/canary/status");
+  }
+
+  async runCanaryNow(): Promise<CanaryResultEntry[]> {
+    const adminKey = getAdminKey();
+    if (!adminKey) {
+      throw new ApiError(
+        401,
+        "/api/v1/canary/run",
+        "Admin key required. Open the admin panel to set it."
+      );
+    }
+    return this.request<CanaryResultEntry[]>("/api/v1/canary/run", {
+      method: "POST",
+      headers: { "X-Admin-Key": adminKey },
+    });
   }
 }
 

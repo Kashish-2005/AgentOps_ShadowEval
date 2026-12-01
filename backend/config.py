@@ -40,7 +40,24 @@ class Settings(BaseSettings):
     HUGGINGFACE_MODEL: str = "facebook/bart-large-cnn"
 
     ADMIN_API_KEY: str = "change-this-in-production"
-    
+
+    # ── Canary / Regression detection ─────────────────────────────────────
+    # Set CANARY_ENABLED=True and configure an interval to have the backend
+    # run a baseline evaluation on a schedule and alert when metrics regress.
+    CANARY_ENABLED: bool = False
+    CANARY_INTERVAL_MINUTES: int = 60
+    CANARY_PERSONAS: list[str] = ["power_user"]
+    CANARY_WEBHOOK_URL: str = ""
+    # Baseline window: compare the fresh canary against the last N runs of
+    # that persona.
+    CANARY_BASELINE_WINDOW: int = 50
+    # Fire a regression alert when efficiency drops below this fraction of
+    # the baseline median.
+    CANARY_EFFICIENCY_RATIO: float = 0.8
+    # Minimum samples required before we trust the baseline. Below this we
+    # still record canary runs but suppress regression alerts.
+    CANARY_MIN_SAMPLES: int = 10
+
     @property
     def is_production(self) -> bool:
         """Returns True if the application is running in production mode."""

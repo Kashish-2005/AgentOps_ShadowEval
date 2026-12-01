@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { Header } from "./components/Header";
 import { StatCard } from "./components/StatCard";
 import { PersonaForm } from "./components/PersonaForm";
@@ -7,8 +7,18 @@ import { MetricsChart } from "./components/MetricsChart";
 import { ResultsTable } from "./components/ResultsTable";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ToastContainer } from "./components/Toast";
+import { AdminKeyModal } from "./components/AdminKeyModal";
+import { CanaryStatusCard } from "./components/CanaryStatus";
 import { useToast } from "./hooks/useToast";
-import { apiClient } from "./utils/api";
+import { useTheme } from "./hooks/useTheme";
+import { useLiveEvents } from "./hooks/useLiveEvents";
+import { useCanary } from "./hooks/useCanary";
+import {
+  apiClient,
+  getAdminKey,
+  setAdminKey,
+  clearAdminKey,
+} from "./utils/api";
 import { formatLatency } from "./utils/format";
 import type {
   RunResult,
@@ -25,7 +35,22 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [initializing, setInitializing] = useState(true);
   const [backendOnline, setBackendOnline] = useState(false);
+  const [adminOpen, setAdminOpen] = useState(false);
+  const [hasAdminKey, setHasAdminKey] = useState<boolean>(() => !!getAdminKey());
   const { toasts, showToast, dismissToast } = useToast();
+  const { theme, toggle: toggleTheme } = useTheme();
+  const {
+    events: liveEvents,
+    status: liveStatus,
+    clear: clearLiveEvents,
+  } = useLiveEvents(true);
+  const {
+    status: canaryStatus,
+    loading: canaryLoading,
+    error: canaryError,
+    runNow: runCanaryNow,
+    runningNow: canaryRunningNow,
+  } = useCanary(true);
 
   const refreshStats = useCallback(async () => {
     try {
@@ -37,8 +62,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     async function init() {
       const online = await apiClient.checkHealth();
+      if (cancelled) return;
       setBackendOnline(online);
 
       const settled = await Promise.allSettled([
@@ -46,6 +73,7 @@ export default function App() {
         apiClient.getHistory(),
         apiClient.getStats(),
       ]);
+      if (cancelled) return;
 
       if (settled[0].status === "fulfilled") setPersonas(settled[0].value);
       else showToast("Could not load personas", "error");
@@ -58,7 +86,10 @@ export default function App() {
       setInitializing(false);
     }
     init();
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [showToast]);
 
   const handleResult = useCallback(
     (result: RunResult) => {
@@ -68,7 +99,10 @@ export default function App() {
         _persisted: true,
       };
       setResults((prev) => [stamped, ...prev]);
-      showToast(`${result.persona_display_name} — score ${result.evaluation.efficiency_score}/10`, "success");
+      showToast(
+        `${result.persona_display_name} — score ${result.evaluation.efficiency_score}/10`,
+        "success"
+      );
       refreshStats();
     },
     [showToast, refreshStats]
@@ -82,7 +116,10 @@ export default function App() {
         _persisted: true,
       }));
       setResults((prev) => [...stamped, ...prev]);
-      showToast(`Batch complete — ${batchResults.length} evaluations`, "success");
+      showToast(
+        `Batch complete — ${batchResults.length} evaluations`,
+        "success"
+      );
       refreshStats();
     },
     [showToast, refreshStats]
@@ -90,24 +127,38 @@ export default function App() {
 
   const handleDelete = useCallback(
     async (id: number) => {
+      if (!getAdminKey()) {
+        showToast("Admin key required — open the admin panel", "warning");
+        setAdminOpen(true);
+        return;
+      }
       try {
         const { deleted } = await apiClient.deleteEvaluation(id);
         if (deleted) {
           setHistory((prev) => prev.filter((r) => r.id !== id));
           showToast("Record deleted", "warning");
           refreshStats();
+        } else {
+          showToast("Record not found", "warning");
         }
-      } catch {
-        showToast("Delete failed", "error");
+      } catch (err: unknown) {
+        const msg =
+          err && typeof err === "object" && "message" in err
+            ? String((err as { message: unknown }).message)
+            : "Delete failed";
+        showToast(msg, "error");
       }
     },
     [showToast, refreshStats]
   );
 
+  const totalRuns =
+    stats?.total_runs ?? results.length + history.length;
+
   const statCards = [
     {
       label: "Total Runs",
-      value: stats?.total_runs ?? results.length + history.length,
+      value: totalRuns,
       icon: "⚡",
       index: 0,
     },
@@ -133,16 +184,44 @@ export default function App() {
     },
   ];
 
-  const allRows = [...results, ...history];
+  const allRows = useMemo(() => [...results, ...history], [results, history]);
 
   return (
     <div className="app-shell">
       <Header
-        runCount={results.length + history.length}
+        runCount={totalRuns}
         backendOnline={backendOnline}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onOpenAdmin={() => setAdminOpen(true)}
+        hasAdminKey={hasAdminKey}
       />
 
       <main className="main-content" id="main">
+        <CanaryStatusCard
+          status={canaryStatus}
+          loading={canaryLoading}
+          error={canaryError}
+          onRunNow={async () => {
+            try {
+              await runCanaryNow();
+              showToast("Canary run complete", "success");
+            } catch (err: unknown) {
+              const msg =
+                err && typeof err === "object" && "message" in err
+                  ? String((err as { message: unknown }).message)
+                  : "Canary run failed";
+              showToast(msg, "error");
+            }
+          }}
+          runningNow={canaryRunningNow}
+          hasAdminKey={hasAdminKey}
+          onRequestAdmin={() => {
+            showToast("Admin key required to run canary", "warning");
+            setAdminOpen(true);
+          }}
+        />
+
         <div className="stats-grid">
           {statCards.map((c) => (
             <StatCard key={c.label} {...c} loading={initializing} />
@@ -161,7 +240,11 @@ export default function App() {
             />
           </div>
           <div className="live-col">
-            <LiveFeed results={results} />
+            <LiveFeed
+              events={liveEvents}
+              status={liveStatus}
+              onClear={clearLiveEvents}
+            />
           </div>
         </div>
 
@@ -174,7 +257,37 @@ export default function App() {
         </ErrorBoundary>
       </main>
 
+      <footer className="app-footer">
+        <span className="app-footer__text">
+          AgentOps-ShadowEval · Persona-driven agent evaluation
+        </span>
+        <a
+          className="app-footer__link"
+          href="https://github.com/Kashish-2005/AgentOps_ShadowEval"
+          target="_blank"
+          rel="noreferrer noopener"
+        >
+          GitHub ↗
+        </a>
+      </footer>
+
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+
+      <AdminKeyModal
+        open={adminOpen}
+        onClose={() => setAdminOpen(false)}
+        onSave={(k) => {
+          setAdminKey(k);
+          setHasAdminKey(true);
+          showToast("Admin key saved for this session", "success");
+        }}
+        onClear={() => {
+          clearAdminKey();
+          setHasAdminKey(false);
+          showToast("Admin session cleared", "info");
+        }}
+        hasExistingKey={hasAdminKey}
+      />
     </div>
   );
 }

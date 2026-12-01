@@ -10,14 +10,14 @@ with automatic serialization of complex types and strict Pydantic validation.
 import os
 import json
 import logging
-import sqlite3
 from datetime import datetime, timezone
-from typing import Any, Literal, AsyncGenerator
+from typing import Any, AsyncGenerator
 from contextlib import asynccontextmanager
-from config import settings
 
 import aiosqlite
 from pydantic import BaseModel, Field, ConfigDict
+
+from config import settings
 
 # Environment configuration
 DB_PATH = settings.DB_PATH
@@ -42,7 +42,7 @@ class EvaluationRecord(BaseModel):
     efficiency_score: int
     success_rate: float = 0.0
     loop_detected: bool
-    risk: str
+    hallucination_risk: str
     risk_factors: list[str] = []
     tool_sequence: list[str] = []
     task_completed: bool
@@ -71,10 +71,23 @@ async def get_db() -> AsyncGenerator[aiosqlite.Connection, None]:
 async def init_db() -> None:
     """
     Initializes the database schema if the table does not exist.
-    
+    Creates the parent directory for the DB file when missing so the app
+    can start cleanly even on a fresh host (outside the Docker volume path).
+
     Raises:
         DatabaseError: If the table creation fails.
     """
+    if DB_PATH != ":memory:":
+        parent = os.path.dirname(os.path.abspath(DB_PATH))
+        if parent and not os.path.isdir(parent):
+            try:
+                os.makedirs(parent, exist_ok=True)
+                logger.info(f"Created DB parent directory: {parent}")
+            except OSError as e:
+                raise DatabaseError(
+                    f"Cannot create DB directory {parent!r}: {e}"
+                )
+
     query = """
     CREATE TABLE IF NOT EXISTS evaluations (
         id                   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -96,6 +109,14 @@ async def init_db() -> None:
     try:
         async with get_db() as db:
             await db.execute(query)
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_evaluations_timestamp "
+                "ON evaluations (timestamp DESC)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_evaluations_persona "
+                "ON evaluations (persona)"
+            )
             await db.commit()
         logger.info(f"Database initialized successfully at: {DB_PATH}")
     except aiosqlite.Error as e:
@@ -134,7 +155,7 @@ async def insert_evaluation(record: EvaluationRecord) -> int:
                     record.efficiency_score,
                     record.success_rate,
                     1 if record.loop_detected else 0,
-                    record.risk,
+                    record.hallucination_risk,
                     json.dumps(record.risk_factors),
                     json.dumps(record.tool_sequence),
                     1 if record.task_completed else 0,
@@ -159,7 +180,7 @@ def _map_row_to_record(row: aiosqlite.Row) -> EvaluationRecord:
         efficiency_score=row["efficiency_score"],
         success_rate=row["success_rate"],
         loop_detected=bool(row["loop_detected"]),
-        risk=row["risk"],
+        hallucination_risk=row["risk"],
         risk_factors=json.loads(row["risk_factors"]),
         tool_sequence=json.loads(row["tool_sequence"]),
         task_completed=bool(row["task_completed"]),
