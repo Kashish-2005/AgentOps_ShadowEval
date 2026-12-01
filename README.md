@@ -248,6 +248,43 @@ checking, and a Docker smoke test on every push to main and every pull request.
 
 ---
 
+## Distributed Tracing
+
+Every HTTP request, persona run, and tool call is wrapped in an OpenTelemetry
+span. The span tree is correlated by `shadoweval.run_id` so you can follow a
+single evaluation across its tool trajectory:
+
+```
+POST /api/v1/evaluate                        (auto-instrumented)
+└── persona.power_user      run_id=<uuid>
+    ├── tool.query_database execution_time_ms=42
+    ├── tool.query_llm      execution_time_ms=180
+    └── tool.financial_calculator status=success
+```
+
+Each persona span also carries `efficiency_score`, `hallucination_risk`,
+`tool_calls`, `latency_ms`, and `task_completed` as attributes, so dashboards
+can slice latency by persona or filter by score without parsing logs.
+
+Enable by setting in `.env`:
+```
+OTEL_ENABLED=True
+OTEL_SERVICE_NAME=shadoweval-backend
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318   # Jaeger, Tempo, or OTLP collector
+OTEL_CONSOLE_EXPORT=False                           # True streams spans to stdout
+```
+
+Quick local view with Jaeger:
+```
+docker run -d --name jaeger \
+  -e COLLECTOR_OTLP_ENABLED=true \
+  -p 16686:16686 -p 4318:4318 \
+  jaegertracing/all-in-one:latest
+# → open http://localhost:16686
+```
+
+---
+
 ## PR Evaluation Gate
 
 Every pull request runs a persona evaluation against the deployed backend and

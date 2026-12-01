@@ -14,6 +14,7 @@ from typing import Any, Literal, Callable, Awaitable
 from pydantic import BaseModel, Field
 
 from events import emit_tool_called, emit_tool_result
+from tracing import get_tracer
 
 
 class ToolInvocationLog(BaseModel):
@@ -128,26 +129,41 @@ async def tracked_tool_call(
     if tracker.run_id and tool_name_hint:
         await emit_tool_called(tracker.run_id, tool_name_hint, payload)
 
-    # Execute the tool
-    result = await tool_fn(payload)
+    tracer = get_tracer()
+    span_name = f"tool.{tool_name_hint or 'unknown'}"
+    span_attrs = {
+        "shadoweval.tool_name": tool_name_hint or "unknown",
+        "shadoweval.run_id": tracker.run_id or "",
+        "shadoweval.payload_keys": ",".join(sorted(payload.keys())),
+    }
 
-    tool_name = getattr(result, "tool_name", tool_name_hint or "unknown")
-    execution_time_ms = float(getattr(result, "execution_time_ms", 0.0))
-    status = getattr(result, "status", "error")
+    with tracer.start_as_current_span(span_name, attributes=span_attrs) as span:
+        try:
+            result = await tool_fn(payload)
+        except Exception as e:
+            span.record_exception(e)
+            raise
 
-    if tracker.run_id:
-        await emit_tool_result(
-            tracker.run_id, tool_name, status, execution_time_ms
+        tool_name = getattr(result, "tool_name", tool_name_hint or "unknown")
+        execution_time_ms = float(getattr(result, "execution_time_ms", 0.0))
+        status = getattr(result, "status", "error")
+
+        span.set_attribute("shadoweval.status", status)
+        span.set_attribute("shadoweval.execution_time_ms", execution_time_ms)
+
+        if tracker.run_id:
+            await emit_tool_result(
+                tracker.run_id, tool_name, status, execution_time_ms
+            )
+
+        log = ToolInvocationLog(
+            tool_name=tool_name,
+            input_payload=payload,
+            execution_time_ms=execution_time_ms,
+            response_status=status,
         )
 
-    log = ToolInvocationLog(
-        tool_name=tool_name,
-        input_payload=payload,
-        execution_time_ms=execution_time_ms,
-        response_status=status,
-    )
+        # Record to tracker (may raise InfiniteLoopError)
+        await tracker.record(log)
 
-    # Record to tracker (may raise InfiniteLoopError)
-    await tracker.record(log)
-
-    return result
+        return result

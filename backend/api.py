@@ -31,6 +31,7 @@ from traffic_engine import run_persona, run_all_personas, RunResult
 from logging_config import setup_logging, get_logger, RequestIDMiddleware
 from events import broadcaster
 from canary import canary_runner, compute_baseline, Baseline, CanaryStatus, CanaryResult
+from tracing import setup_tracing, shutdown_tracing
 from database import (
     init_db,
     insert_evaluation,
@@ -95,6 +96,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         raise
     logger.info(f"AgentOps-ShadowEval started. Personas: {list(PERSONAS.keys())}")
     try:
+        setup_tracing(app)
+    except Exception as e:
+        logger.error(f"Tracing setup failed: {e}")
+    try:
         canary_runner.start()
     except Exception as e:
         logger.error(f"Canary scheduler failed to start: {e}")
@@ -103,6 +108,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         canary_runner.stop()
     except Exception as e:
         logger.warning(f"Canary scheduler shutdown error: {e}")
+    try:
+        shutdown_tracing()
+    except Exception as e:
+        logger.warning(f"Tracing shutdown error: {e}")
     logger.info("Shutdown complete.")
 
 

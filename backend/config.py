@@ -58,6 +58,18 @@ class Settings(BaseSettings):
     # still record canary runs but suppress regression alerts.
     CANARY_MIN_SAMPLES: int = 10
 
+    # ── OpenTelemetry tracing ─────────────────────────────────────────────
+    # When enabled, emits spans for each HTTP request, each persona run, and
+    # each tool call. Export goes to an OTLP collector if the endpoint is set,
+    # otherwise to stdout in human-readable form (useful for local dev).
+    OTEL_ENABLED: bool = False
+    OTEL_SERVICE_NAME: str = "shadoweval-backend"
+    # Base URL of an OTLP/HTTP collector (e.g. http://localhost:4318). Empty
+    # string means "no OTLP exporter — use console if OTEL_ENABLED".
+    OTEL_EXPORTER_OTLP_ENDPOINT: str = ""
+    # Also mirror to the terminal even when OTLP is configured.
+    OTEL_CONSOLE_EXPORT: bool = False
+
     @property
     def is_production(self) -> bool:
         """Returns True if the application is running in production mode."""
