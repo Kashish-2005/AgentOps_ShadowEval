@@ -43,15 +43,42 @@ function getTools(r: Row): string[] {
   return r.tool_sequence;
 }
 
+function rowKey(r: Row): string {
+  return isRecord(r) ? `rec-${r.id}` : `run-${(r as RunResult).run_id}`;
+}
+
 interface ResultsTableProps {
   results: Row[];
   onDelete?: (id: number) => void;
+  onCompare?: (a: Row, b: Row) => void;
 }
 
-export function ResultsTable({ results, onDelete }: ResultsTableProps) {
+export function ResultsTable({ results, onDelete, onCompare }: ResultsTableProps) {
   const [sortKey, setSortKey] = useState<SortKey>("latency");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
   const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
+  const [compareMode, setCompareMode] = useState<boolean>(false);
+  const [selected, setSelected] = useState<string[]>([]);
+
+  function toggleSelect(key: string) {
+    setSelected((prev) => {
+      if (prev.includes(key)) return prev.filter((k) => k !== key);
+      if (prev.length >= 2) return [prev[1], key];
+      return [...prev, key];
+    });
+  }
+
+  function runCompare() {
+    if (!onCompare || selected.length !== 2) return;
+    const a = results.find((r) => rowKey(r) === selected[0]);
+    const b = results.find((r) => rowKey(r) === selected[1]);
+    if (a && b) onCompare(a, b);
+  }
+
+  function exitCompareMode() {
+    setCompareMode(false);
+    setSelected([]);
+  }
 
   const displayed = results.slice(0, 50);
 
@@ -116,14 +143,50 @@ export function ResultsTable({ results, onDelete }: ResultsTableProps) {
           Evaluation History
           <span className="count-badge mono">{results.length}</span>
         </h2>
-        {results.length > 50 && (
-          <p className="table-note">Showing 50 most recent</p>
-        )}
+        <div className="card__header-right">
+          {onCompare && (
+            compareMode ? (
+              <div className="compare-controls">
+                <span className="compare-controls__hint mono">
+                  select {2 - selected.length === 0 ? "to compare" : `${2 - selected.length} more`}
+                </span>
+                <button
+                  type="button"
+                  className="btn-primary btn-primary--sm"
+                  onClick={runCompare}
+                  disabled={selected.length !== 2}
+                >
+                  compare
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-ghost--sm"
+                  onClick={exitCompareMode}
+                >
+                  cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="btn-ghost btn-ghost--sm"
+                onClick={() => setCompareMode(true)}
+                disabled={results.length < 2}
+              >
+                compare runs
+              </button>
+            )
+          )}
+          {results.length > 50 && (
+            <p className="table-note">Showing 50 most recent</p>
+          )}
+        </div>
       </div>
       <div className="table-wrap">
         <table className="results-table" aria-label="Evaluation results">
           <thead>
             <tr>
+              {compareMode && <th aria-label="Select for compare" />}
               <th><SortBtn col="persona" label="Persona" /></th>
               <th><SortBtn col="latency" label="Latency" /></th>
               <th><SortBtn col="tokens" label="Tokens" /></th>
@@ -146,15 +209,27 @@ export function ResultsTable({ results, onDelete }: ResultsTableProps) {
                 const ts = getTimestamp(row);
                 const rowId = isRecord(row) ? row.id : null;
 
+                const rk = rowKey(row);
+                const isSelected = selected.includes(rk);
                 return (
                   <motion.tr
-                    key={isRecord(row) ? `rec-${row.id}` : `run-${(row as RunResult).run_id}`}
-                    className={`results-row ${isNewest ? "results-row--newest" : ""}`}
+                    key={rk}
+                    className={`results-row ${isNewest ? "results-row--newest" : ""} ${isSelected ? "results-row--selected" : ""}`}
                     initial={{ opacity: 0, y: 6 }}
                     animate={{ opacity: 1, y: 0 }}
                     exit={{ opacity: 0 }}
                     transition={{ duration: 0.2, delay: i * 0.03 }}
                   >
+                    {compareMode && (
+                      <td className="compare-cell">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelect(rk)}
+                          aria-label="Select for comparison"
+                        />
+                      </td>
+                    )}
                     <td>
                       <div className="cell-persona">
                         <span className="cell-persona__name">{getPersonaName(row)}</span>

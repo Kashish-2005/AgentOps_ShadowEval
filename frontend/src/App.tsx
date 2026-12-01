@@ -9,6 +9,8 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ToastContainer } from "./components/Toast";
 import { AdminKeyModal } from "./components/AdminKeyModal";
 import { CanaryStatusCard } from "./components/CanaryStatus";
+import { CompareModal } from "./components/CompareModal";
+import type { ComparableRow } from "./utils/compare";
 import { useToast } from "./hooks/useToast";
 import { useTheme } from "./hooks/useTheme";
 import { useLiveEvents } from "./hooks/useLiveEvents";
@@ -37,6 +39,7 @@ export default function App() {
   const [backendOnline, setBackendOnline] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
   const [hasAdminKey, setHasAdminKey] = useState<boolean>(() => !!getAdminKey());
+  const [comparePair, setComparePair] = useState<{ a: ComparableRow; b: ComparableRow } | null>(null);
   const { toasts, showToast, dismissToast } = useToast();
   const { theme, toggle: toggleTheme } = useTheme();
   const {
@@ -253,7 +256,11 @@ export default function App() {
         </ErrorBoundary>
 
         <ErrorBoundary>
-          <ResultsTable results={allRows} onDelete={handleDelete} />
+          <ResultsTable
+            results={allRows}
+            onDelete={handleDelete}
+            onCompare={(a, b) => setComparePair({ a, b })}
+          />
         </ErrorBoundary>
       </main>
 
@@ -272,6 +279,13 @@ export default function App() {
       </footer>
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+
+      <CompareModal
+        open={!!comparePair}
+        a={comparePair?.a ?? null}
+        b={comparePair?.b ?? null}
+        onClose={() => setComparePair(null)}
+      />
 
       <AdminKeyModal
         open={adminOpen}
