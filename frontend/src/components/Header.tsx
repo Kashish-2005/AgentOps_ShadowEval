@@ -22,28 +22,15 @@ export function Header({
       <div className="app-header__left">
         <div className="app-header__brand">
           <span className="app-header__logo" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="22" height="22">
-              <path
-                d="M12 2L3 7v6c0 5 3.8 9.3 9 10 5.2-.7 9-5 9-10V7l-9-5z"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M8 12.5l2.8 2.8L16 10"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
+            <svg viewBox="0 0 16 16" width="18" height="18">
+              <circle cx="8" cy="8" r="7" fill="none" stroke="currentColor" strokeWidth="1.25" opacity="0.4" />
+              <circle cx="8" cy="8" r="2.5" fill="currentColor" />
             </svg>
           </span>
-          <span className="app-header__name mono">AgentOps</span>
-          <span className="app-header__accent mono">ShadowEval</span>
+          <span className="app-header__name">AgentOps</span>
+          <span className="app-header__sep" aria-hidden="true">·</span>
+          <span className="app-header__accent">ShadowEval</span>
         </div>
-        <span className="app-header__version mono">v1.0.0</span>
       </div>
 
       <div className="app-header__right">
