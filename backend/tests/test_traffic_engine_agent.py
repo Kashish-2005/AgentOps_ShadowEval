@@ -267,3 +267,116 @@ async def test_random_mode_produces_nonzero_tokens_via_tiktoken(
     # Cost falls back to gpt-4o-mini rate for unknown models.
     assert result.estimated_cost_usd >= 0.0
     assert result.tokens_estimated is True
+
+
+# ── Judge integration ─────────────────────────────────────────────────────
+
+
+def _judge_response(payload: dict[str, Any]) -> ChatResponse:
+    """Build a ChatResponse carrying a judge rubric JSON payload as content."""
+    import json as _json
+
+    return ChatResponse(
+        content=_json.dumps(payload),
+        finish_reason="stop",
+        provider="scripted",
+        model="scripted-judge-model",
+        prompt_tokens=200,
+        completion_tokens=60,
+        total_tokens=260,
+    )
+
+
+@pytest.mark.asyncio
+async def test_judge_is_skipped_by_default(
+    enable_agent_mode: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """USE_JUDGE defaults to False: judge fields are zero / empty."""
+    provider = ScriptedProvider([_final_response("Direct answer.")])
+    _inject_provider(monkeypatch, provider)
+    semaphore = asyncio.Semaphore(1)
+    result = await traffic_engine.run_persona(
+        persona=PERSONAS["power_user"],
+        semaphore=semaphore,
+        persona_key="power_user",
+    )
+    assert result.judge_overall_score == 0.0
+    assert result.judge_parsed is False
+    assert result.judge_model == ""
+    assert result.judge_error is None
+
+
+@pytest.mark.asyncio
+async def test_judge_score_propagates_to_runresult(
+    enable_agent_mode: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With USE_JUDGE=True, judge metadata fills the RunResult."""
+    monkeypatch.setattr(traffic_engine.settings, "USE_JUDGE", True)
+
+    # Two scripted responses are returned in order: one for the agent
+    # (final answer), one for the judge call. The single provider instance
+    # is reused for both because _run_judge calls get_provider() again —
+    # we point it at the same ScriptedProvider.
+    provider = ScriptedProvider(
+        [
+            _final_response("The total is 6."),
+            _judge_response({
+                "overall_score": 9,
+                "dimensions": {
+                    "task_completion": 10,
+                    "tool_efficiency": 8,
+                    "reasoning_quality": 9,
+                    "hallucination_avoidance": 10,
+                },
+                "reasoning": "Direct answer grounded in tool output.",
+            }),
+        ]
+    )
+    _inject_provider(monkeypatch, provider)
+
+    semaphore = asyncio.Semaphore(1)
+    result = await traffic_engine.run_persona(
+        persona=PERSONAS["power_user"],
+        semaphore=semaphore,
+        persona_key="power_user",
+    )
+
+    assert result.judge_parsed is True
+    assert result.judge_overall_score == 9.0
+    assert result.judge_dimensions["task_completion"] == 10.0
+    assert result.judge_dimensions["hallucination_avoidance"] == 10.0
+    assert "Direct answer" in result.judge_reasoning
+    assert result.judge_model == "scripted-judge-model"
+    assert result.judge_cost_usd >= 0.0
+
+
+@pytest.mark.asyncio
+async def test_judge_skipped_when_agent_fails(
+    enable_agent_mode: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Judge is not run when the agent terminated with provider_error."""
+    monkeypatch.setattr(traffic_engine.settings, "USE_JUDGE", True)
+
+    from llm_providers import ProviderError
+
+    def _broken_provider(*_a: Any, **_kw: Any) -> Any:
+        raise ProviderError("missing GROQ_API_KEY")
+
+    monkeypatch.setattr(traffic_engine, "get_provider", _broken_provider)
+
+    semaphore = asyncio.Semaphore(1)
+    result = await traffic_engine.run_persona(
+        persona=PERSONAS["power_user"],
+        semaphore=semaphore,
+        persona_key="power_user",
+    )
+
+    assert result.agent_terminated_reason == "provider_error"
+    # Judge never ran: no cost, no model, no error either.
+    assert result.judge_parsed is False
+    assert result.judge_overall_score == 0.0
+    assert result.judge_model == ""
+    assert result.judge_error is None

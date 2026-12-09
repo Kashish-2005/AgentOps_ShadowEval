@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from agent import Agent, AgentResult, build_persona_system_prompt
 from config import settings
+from judge import JudgeScore, judge_run
 from llm_providers import ProviderError, get_provider
 from personas import PersonaProfile
 from token_metering import count_tokens, estimate_cost_usd
@@ -63,6 +64,18 @@ class RunResult(BaseModel):
     # estimate of the mock tool payloads routed through the pricing table.
     estimated_cost_usd: float = 0.0
     tokens_estimated: bool = False
+    # LLM-as-judge rubric score. Populated only when USE_JUDGE=True and a
+    # judgeable trajectory (agent mode) ran. judge_parsed=False marks runs
+    # where the judge was invoked but its response could not be parsed —
+    # distinguishable in the UI from runs that were never judged.
+    judge_overall_score: float = 0.0
+    judge_dimensions: dict[str, float] = Field(default_factory=dict)
+    judge_reasoning: str = ""
+    judge_model: str = ""
+    judge_latency_ms: int = 0
+    judge_cost_usd: float = 0.0
+    judge_parsed: bool = False
+    judge_error: str | None = None
 
 
 async def run_persona(
@@ -174,6 +187,28 @@ async def run_persona(
                 loop_detected=loop_detected,
             )
 
+            # Judge runs after evaluate() so timing/latency the user sees
+            # reflects the agent itself; the judge's own cost+tokens are
+            # tracked separately on the RunResult so dashboards can split
+            # "work done by the agent" from "cost of grading it".
+            judge_score: JudgeScore | None = None
+            if (
+                settings.USE_JUDGE
+                and agent_result is not None
+                and agent_result.terminated_reason != "provider_error"
+            ):
+                judge_user_prompt = custom_prompt or _default_user_prompt_for(persona)
+                judge_score = await _run_judge(
+                    user_prompt=judge_user_prompt,
+                    tool_sequence=tool_sequence,
+                    final_answer=agent_result.content,
+                )
+                span.set_attribute(
+                    "shadoweval.judge_overall_score",
+                    judge_score.overall_score,
+                )
+                span.set_attribute("shadoweval.judge_parsed", judge_score.parsed)
+
             # Token accounting. When the agent ran, we trust its numbers
             # (real provider usage OR a tiktoken fallback). When random
             # mode ran, we score the mock tool payloads with tiktoken against
@@ -247,6 +282,26 @@ async def run_persona(
                 agent_final_answer=agent_result.content if agent_result else None,
                 estimated_cost_usd=round(run_cost_usd, 6),
                 tokens_estimated=tokens_were_estimated,
+                judge_overall_score=(
+                    judge_score.overall_score if judge_score else 0.0
+                ),
+                judge_dimensions=(
+                    judge_score.dimensions if judge_score else {}
+                ),
+                judge_reasoning=(
+                    judge_score.reasoning if judge_score else ""
+                ),
+                judge_model=judge_score.model if judge_score else "",
+                judge_latency_ms=(
+                    judge_score.latency_ms if judge_score else 0
+                ),
+                judge_cost_usd=(
+                    judge_score.estimated_cost_usd if judge_score else 0.0
+                ),
+                judge_parsed=(
+                    judge_score.parsed if judge_score else False
+                ),
+                judge_error=judge_score.error if judge_score else None,
             )
 
 
@@ -382,6 +437,35 @@ async def _run_agent_mode(
     result = await agent.run(system_prompt=system_prompt, user_prompt=user_prompt)
     tool_sequence.extend(result.tool_sequence)
     return result
+
+
+async def _run_judge(
+    user_prompt: str,
+    tool_sequence: list[str],
+    final_answer: str | None,
+) -> JudgeScore:
+    """Score the trajectory with the configured provider.
+
+    Reuses the same provider the agent would use (via ``get_provider``) so
+    the judge runs on the same free-tier credentials. A provider-level
+    failure returns a :class:`JudgeScore` with ``parsed=False`` + the
+    reason on ``error`` — no exception escapes, because a broken judge
+    must not take out the surrounding run.
+    """
+    try:
+        provider = get_provider()
+    except ProviderError as e:
+        logger.warning(f"Judge provider unavailable ({e}); skipping judge")
+        return JudgeScore(parsed=False, error=str(e))
+
+    return await judge_run(
+        provider=provider,
+        user_prompt=user_prompt,
+        tool_sequence=tool_sequence,
+        final_answer=final_answer,
+        max_tokens=settings.JUDGE_MAX_TOKENS,
+        timeout_seconds=settings.JUDGE_HTTP_TIMEOUT_SECONDS,
+    )
 
 
 async def run_all_personas(

@@ -55,6 +55,16 @@ class Settings(BaseSettings):
     # Timeout for each individual provider HTTP call, in seconds.
     AGENT_HTTP_TIMEOUT_SECONDS: int = 20
 
+    # ── LLM-as-judge rubric scoring ───────────────────────────────────────
+    # When True AND the agent ran for a given run, the judge scores the
+    # trajectory on a 4-dimension rubric. Left off by default so random
+    # mode / no-API-key demos don't fire doomed provider calls.
+    USE_JUDGE: bool = False
+    # Max tokens the judge is allowed to emit. Enough for a JSON object
+    # with four dimension scores + a short reasoning string.
+    JUDGE_MAX_TOKENS: int = 400
+    JUDGE_HTTP_TIMEOUT_SECONDS: int = 20
+
     # Groq Cloud — free tier at console.groq.com. Native tool calling,
     # OpenAI-compatible endpoint, fastest open-model inference available.
     GROQ_API_KEY: str = ""
