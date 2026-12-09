@@ -27,14 +27,17 @@ how an agent reaches those answers — tracking tool usage, execution flow,
 latency, hallucination risk, and behavioral efficiency across a complete
 agent trajectory.
 
-The framework simulates five distinct user personas with different interaction
-styles and risk tolerances, records complete execution trajectories through
-a trajectory tracker, integrates real HuggingFace inference
-(facebook/bart-large-cnn) alongside deterministic mock tools, persists
-evaluation history in SQLite with WAL mode for concurrent write safety,
-exposes Prometheus metrics for observability, and provides a React dashboard
-for real-time visualization. Real users can also submit their own prompts
-directly through the custom evaluation endpoint.
+The framework drives five distinct user personas against a real
+tool-calling LLM agent that plans, calls tools, observes results, and
+iterates until it reaches a final answer — through a provider-agnostic
+abstraction over Groq (native tool calling) and HuggingFace (prompt-based
+fallback). Every tool invocation is captured by a trajectory tracker,
+scored for efficiency and hallucination risk, and persisted in SQLite with
+WAL mode for concurrent write safety. Prometheus metrics, OpenTelemetry
+spans, structured JSON logs, and a WebSocket live-event feed are emitted
+for every run and correlated by a single `run_id`. A React dashboard
+visualizes the data in real time; users can submit their own prompts
+through the custom evaluation endpoint.
 
 ---
 
@@ -43,6 +46,12 @@ directly through the custom evaluation endpoint.
 ```mermaid
 graph TD
     A[Personas] --> B[Traffic Engine]
+    B -->|USE_REAL_AGENT=True| AG[Agent loop]
+    B -->|USE_REAL_AGENT=False| RT[Random tool selector]
+
+    AG --> LP[LLM Provider]
+    LP --> GQ[Groq native tool calling]
+    LP --> HF[HuggingFace prompt-based]
 
     subgraph Tools
         T1[query_database mock]
@@ -50,9 +59,12 @@ graph TD
         T3[query_llm HuggingFace]
     end
 
-    B --> T1
-    B --> T2
-    B --> T3
+    AG --> T1
+    AG --> T2
+    AG --> T3
+    RT --> T1
+    RT --> T2
+    RT --> T3
 
     T1 --> C[Trajectory Tracker]
     T2 --> C
@@ -61,8 +73,10 @@ graph TD
     C --> D[Validator]
     D --> E[FastAPI Backend]
 
-    E --> F[(SQLite)]
+    E --> F[(SQLite WAL)]
     E --> G[Prometheus]
+    E --> OT[OpenTelemetry]
+    E --> WS[WebSocket live feed]
     E --> H[React Dashboard]
 
     H -->|Custom Prompt| E
@@ -72,13 +86,21 @@ graph TD
 
 ## Tech Stack
 
-**Backend:** Python 3.11, FastAPI, Pydantic v2, aiosqlite, aiohttp,
-prometheus-client, python-json-logger
+**Backend:** Python 3.11, FastAPI, Pydantic v2, aiosqlite (WAL), aiohttp,
+prometheus-client, python-json-logger, slowapi, APScheduler, OpenTelemetry
+(API/SDK/OTLP + FastAPI instrumentation).
 
-**Frontend:** React 18, TypeScript, Recharts, Framer Motion
+**Agent runtime:** Groq Cloud (`llama-3.3-70b-versatile`, native OpenAI-
+compatible tool calling) with HuggingFace Inference as a prompt-based
+fallback — behind one `LLMProvider` interface.
 
-**Infrastructure:** Docker, Docker Compose, GitHub Actions CI,
-Prometheus, Railway, Vercel
+**Frontend:** React 19, TypeScript, Vite, Recharts, Framer Motion, vanilla
+CSS with custom properties.
+
+**Infrastructure:** Docker (multi-stage, non-root, read-only rootfs),
+Docker Compose, GitHub Actions CI (pytest + typecheck + pip-audit +
+npm audit + CodeQL + docker smoke test + PR evaluation gate), Prometheus,
+Vercel (frontend), Render / Railway (backend).
 
 ---
 
@@ -179,7 +201,8 @@ rather than relying on it being pre-populated in the formatted dict.
 cd backend
 pip install -r requirements-dev.txt
 pytest tests/ -v
-# 31 tests covering tools, tracker, and validator
+# 95 tests across tools, tracker, validator, canary, security, tracing,
+# LLM providers, agent loop, and traffic-engine agent integration
 ```
 
 ---
@@ -188,47 +211,46 @@ pytest tests/ -v
 ```text
 AgentOps-ShadowEval/
 ├── backend/
-│   ├── api.py                    # FastAPI API endpoints
-│   ├── config.py                 # Application configuration
-│   ├── database.py               # SQLite database operations
-│   ├── logging_config.py         # Structured logging configuration
-│   ├── personas.py               # Persona definitions
-│   ├── tools.py                  # Simulated and LLM tool implementations
-│   ├── tracker.py                # Tool trajectory tracking & loop detection
-│   ├── traffic_engine.py         # Evaluation orchestration engine
-│   ├── validator.py              # Evaluation scoring & risk analysis
+│   ├── api.py                    # FastAPI routes + middleware + WebSocket
+│   ├── agent.py                  # Tool-calling Agent loop
+│   ├── canary.py                 # Scheduled canary + regression detection
+│   ├── config.py                 # pydantic-settings singleton
+│   ├── database.py               # aiosqlite WAL DAL
+│   ├── events.py                 # EventBroadcaster for live feed
+│   ├── llm_providers.py          # Groq + HuggingFace provider abstraction
+│   ├── logging_config.py         # Structured JSON logging + request_id
+│   ├── personas.py               # Five PersonaProfile definitions
+│   ├── tool_schemas.py           # OpenAI-compatible tool JSON schemas
+│   ├── tools.py                  # TOOL_REGISTRY (DB, calc, HF LLM)
+│   ├── tracing.py                # OpenTelemetry bootstrap
+│   ├── tracker.py                # TrajectoryTracker + loop detection
+│   ├── traffic_engine.py         # run_persona / run_all_personas
+│   ├── validator.py              # EvaluationReport scoring
 │   ├── requirements.txt
 │   ├── requirements-dev.txt
 │   ├── pyproject.toml
 │   ├── .env.example
-│   ├── tests/
-│   │   ├── __init__.py
-│   │   ├── conftest.py
-│   │   ├── test_tools.py
-│   │   ├── test_tracker.py
-│   │   └── test_validator.py
-│   └── shadoweval.db             # SQLite database (generated locally)
+│   ├── Dockerfile                # Multi-stage, non-root, slim-python
+│   └── tests/                    # 95 tests (pytest + pytest-asyncio)
 │
 ├── frontend/
-│   ├── public/
-│   ├── src/
-│   │   ├── components/           # UI components
-│   │   ├── hooks/                # Custom React hooks
-│   │   ├── types/                # TypeScript types
-│   │   ├── utils/                # API client & helper utilities
-│   │   ├── App.tsx
-│   │   └── main.tsx
+│   ├── src/                      # React 19 + Vite + TypeScript
 │   ├── package.json
-│   ├── tsconfig.json
+│   ├── Dockerfile                # nginx-unprivileged
+│   ├── nginx.conf                # security headers + WS passthrough
 │   └── vite.config.ts
 │
+├── scripts/
+│   └── pr_eval.py                # Stdlib-only PR-gate CLI
+├── .github/workflows/
+│   ├── ci.yml                    # test + typecheck + audit + docker-smoke
+│   ├── codeql.yml                # SAST, Python + JS/TS, weekly cron
+│   └── shadoweval-pr.yml         # PR evaluation gate (comments + hard-fail)
 ├── img/                          # Project screenshots
-├── .github/
-│   └── workflows/
-│       └── ci.yml                # GitHub Actions CI pipeline
-├── docker-compose.yml
+├── docker-compose.yml            # read_only, cap_drop ALL, no-new-privileges
 ├── prometheus.yml
 ├── Makefile
+├── PROJECT_BRIEF.md              # Full project reference
 ├── README.md
 └── LICENSE
 ```
@@ -262,6 +284,60 @@ volume. Environment variables managed through Railway's dashboard including
 
 ---
 
+## Real Agent Mode
+
+ShadowEval can drive its five personas against a real tool-calling LLM
+agent, not just the deterministic random-tool simulator. When
+`USE_REAL_AGENT=True`, `traffic_engine` hands each run to an `Agent` that:
+
+1. Receives a persona-aware system prompt plus a user turn.
+2. Sends the conversation and every available tool's JSON Schema to the
+   configured LLM provider.
+3. Executes any tool the model requests via the same `tracked_tool_call`
+   path the random mode uses — so every real-agent run emits identical
+   OpenTelemetry spans, WebSocket live-feed events, loop-detection safety,
+   and SQLite history rows.
+4. Appends each tool result back to the transcript and loops until the
+   model returns a final text answer, hits `AGENT_MAX_ITERATIONS`, or the
+   tracker trips its infinite-loop detector.
+
+### Provider abstraction
+
+Two providers ship behind one `LLMProvider` contract:
+
+| Provider | Tool calling | Why pick it |
+|---|---|---|
+| **Groq Cloud** (default) | Native, OpenAI-compatible | Fastest open-model inference, generous free tier at [console.groq.com](https://console.groq.com) |
+| **HuggingFace** | Prompt-based (JSON fenced block, balanced-brace parser) | Works with any instruction-tuned model; honest fallback when Groq is unavailable |
+
+Add a third provider by subclassing `LLMProvider` in
+[`backend/llm_providers.py`](backend/llm_providers.py) — the Agent, tracker,
+validator, metrics, and UI all stay unchanged.
+
+### Enable it
+
+```bash
+# backend/.env
+USE_REAL_AGENT=True
+LLM_PROVIDER=groq                       # or "huggingface"
+GROQ_API_KEY=gsk_...                    # free at console.groq.com
+GROQ_MODEL=llama-3.3-70b-versatile
+AGENT_MAX_ITERATIONS=6
+AGENT_HTTP_TIMEOUT_SECONDS=20
+```
+
+If the provider is unreachable (missing key, outage, timeout), the engine
+transparently falls back to random mode and surfaces the reason in the
+run's `agent_terminated_reason` field so the dashboard still renders a
+complete result — the demo never breaks.
+
+Each `RunResult` now carries `agent_mode`, `agent_provider`, `agent_model`,
+`agent_iterations`, `agent_terminated_reason`, and token counts
+(`agent_prompt_tokens`, `agent_completion_tokens`, `agent_total_tokens`)
+so the UI can show "agent mode on" with per-run provenance.
+
+---
+
 ## Distributed Tracing
 
 Every HTTP request, persona run, and tool call is wrapped in an OpenTelemetry
@@ -276,9 +352,13 @@ POST /api/v1/evaluate                        (auto-instrumented)
     └── tool.financial_calculator status=success
 ```
 
-Each persona span also carries `efficiency_score`, `hallucination_risk`,
-`tool_calls`, `latency_ms`, and `task_completed` as attributes, so dashboards
-can slice latency by persona or filter by score without parsing logs.
+Each persona span carries `efficiency_score`, `hallucination_risk`,
+`tool_calls`, `latency_ms`, and `task_completed` as attributes. When the
+real agent loop is active, the span also records `shadoweval.mode`,
+`shadoweval.agent_provider`, `shadoweval.agent_model`,
+`shadoweval.agent_iterations`, and `shadoweval.agent_terminated_reason`
+so dashboards can slice latency by provider, filter by termination
+reason, or compare model performance by persona without parsing logs.
 
 Enable by setting in `.env`:
 ```

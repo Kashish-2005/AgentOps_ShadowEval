@@ -24,6 +24,14 @@ export interface EvaluationReport {
   risk_factors: string[];
 }
 
+export type AgentTerminatedReason =
+  | ""
+  | "final_answer"
+  | "max_iterations"
+  | "loop_detected"
+  | "no_content"
+  | "provider_error";
+
 export interface RunResult {
   run_id: string;
   persona_name: string;
@@ -33,6 +41,17 @@ export interface RunResult {
   loop_detected: boolean;
   evaluation: EvaluationReport;
   tool_sequence: string[];
+  // Populated only when the backend ran in real-agent mode. Zero/empty
+  // fields in random mode so UI can show "agent mode on" without a flag.
+  agent_mode?: boolean;
+  agent_provider?: string;
+  agent_model?: string;
+  agent_iterations?: number;
+  agent_terminated_reason?: AgentTerminatedReason;
+  agent_prompt_tokens?: number;
+  agent_completion_tokens?: number;
+  agent_total_tokens?: number;
+  agent_final_answer?: string | null;
   _timestamp?: string;
   _persisted?: boolean;
 }
