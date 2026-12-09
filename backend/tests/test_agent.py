@@ -384,6 +384,108 @@ class TestAgentLoop:
         assert result.terminated_reason == "no_content"
 
 
+class TestAgentCostAccounting:
+    @pytest.mark.asyncio
+    async def test_cost_uses_provider_reported_tokens(
+        self, fresh_tracker: TrajectoryTracker
+    ) -> None:
+        provider = StubProvider(
+            [
+                ChatResponse(
+                    content="done",
+                    finish_reason="stop",
+                    prompt_tokens=1_000_000,
+                    completion_tokens=0,
+                    total_tokens=1_000_000,
+                    model="gpt-4o-mini",
+                    provider="stub",
+                )
+            ]
+        )
+        agent = Agent(
+            provider=provider,
+            tools_registry={},
+            tracker=fresh_tracker,
+        )
+        result = await agent.run("sys", "q")
+        # 1M prompt tokens * $0.15/M + 0 completion = $0.15
+        assert result.estimated_cost_usd == 0.15
+        assert result.tokens_estimated is False
+        assert result.prompt_tokens == 1_000_000
+
+    @pytest.mark.asyncio
+    async def test_cost_estimates_tokens_when_provider_omits_usage(
+        self, fresh_tracker: TrajectoryTracker
+    ) -> None:
+        # HuggingFace prompt-based path commonly leaves usage fields at 0.
+        provider = StubProvider(
+            [
+                ChatResponse(
+                    content="the answer is 42",
+                    finish_reason="stop",
+                    model="mistralai/mistral-7b-instruct-v0.3",
+                    provider="huggingface",
+                )
+            ]
+        )
+        agent = Agent(
+            provider=provider,
+            tools_registry={},
+            tracker=fresh_tracker,
+        )
+        result = await agent.run("system prompt", "user question")
+        # HF models are modeled as free; cost is still $0 but tokens must
+        # now be non-zero and the estimated flag must flip on.
+        assert result.estimated_cost_usd == 0.0
+        assert result.tokens_estimated is True
+        assert result.prompt_tokens > 0
+        assert result.completion_tokens > 0
+
+    @pytest.mark.asyncio
+    async def test_cost_accumulates_across_iterations(
+        self, fresh_tracker: TrajectoryTracker
+    ) -> None:
+        provider = StubProvider(
+            [
+                ChatResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="c1",
+                            name="query_database",
+                            arguments={"table": "users"},
+                        )
+                    ],
+                    finish_reason="tool_calls",
+                    prompt_tokens=500_000,
+                    completion_tokens=500_000,
+                    total_tokens=1_000_000,
+                    model="gpt-4o-mini",
+                    provider="stub",
+                ),
+                ChatResponse(
+                    content="done",
+                    finish_reason="stop",
+                    prompt_tokens=500_000,
+                    completion_tokens=500_000,
+                    total_tokens=1_000_000,
+                    model="gpt-4o-mini",
+                    provider="stub",
+                ),
+            ]
+        )
+        agent = Agent(
+            provider=provider,
+            tools_registry={"query_database": _fake_tool_ok},
+            tracker=fresh_tracker,
+        )
+        result = await agent.run("sys", "q")
+        # Per iteration: 500k prompt * $0.15/M + 500k completion * $0.60/M
+        #              = $0.075 + $0.30 = $0.375
+        # Two iterations = $0.75.
+        assert result.estimated_cost_usd == 0.75
+        assert result.total_tokens == 2_000_000
+
+
 class TestSystemPrompt:
     def test_build_includes_persona_fields(self) -> None:
         profile = {

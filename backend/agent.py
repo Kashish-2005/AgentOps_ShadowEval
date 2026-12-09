@@ -31,6 +31,11 @@ from llm_providers import (
     ProviderError,
     ToolCall,
 )
+from token_metering import (
+    count_message_tokens,
+    count_tokens,
+    estimate_cost_usd,
+)
 from tool_schemas import TOOL_SCHEMAS
 from tracker import InfiniteLoopError, TrajectoryTracker, tracked_tool_call
 
@@ -55,6 +60,13 @@ class AgentResult(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    # Real USD cost accumulated across every provider call this run,
+    # using the active model's rate from :data:`token_metering.PRICING`.
+    estimated_cost_usd: float = 0.0
+    # True when any provider response in this run omitted usage numbers and
+    # we had to estimate tokens via tiktoken. Dashboards can show a hint
+    # rather than claim the cost is exact.
+    tokens_estimated: bool = False
     terminated_reason: TerminationReason = "final_answer"
     provider: str = ""
     model: str = ""
@@ -99,6 +111,8 @@ class Agent:
         prompt_tokens = 0
         completion_tokens = 0
         total_tokens = 0
+        cost_usd = 0.0
+        tokens_estimated = False
         iterations = 0
         reason: TerminationReason = "max_iterations"
         final_content: str | None = None
@@ -108,12 +122,25 @@ class Agent:
         try:
             for iteration in range(1, self.max_iterations + 1):
                 iterations = iteration
+                # Snapshot messages BEFORE the call so our token fallback
+                # can estimate the prompt side if the provider skips usage.
+                messages_before = [m.model_dump() for m in messages]
                 response = await self._chat(messages)
-                prompt_tokens += response.prompt_tokens
-                completion_tokens += response.completion_tokens
-                total_tokens += response.total_tokens
                 last_model = response.model or last_model
                 last_provider_name = response.provider or last_provider_name
+
+                call_prompt, call_completion, estimated = _resolve_tokens(
+                    response=response,
+                    messages_before_call=messages_before,
+                    model=response.model or last_model,
+                )
+                tokens_estimated = tokens_estimated or estimated
+                prompt_tokens += call_prompt
+                completion_tokens += call_completion
+                total_tokens += call_prompt + call_completion
+                cost_usd += estimate_cost_usd(
+                    call_prompt, call_completion, response.model or last_model
+                )
 
                 if not response.tool_calls:
                     final_content = response.content
@@ -153,6 +180,8 @@ class Agent:
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 total_tokens=total_tokens,
+                estimated_cost_usd=round(cost_usd, 6),
+                tokens_estimated=tokens_estimated,
                 terminated_reason="provider_error",
                 provider=last_provider_name,
                 model=last_model,
@@ -166,6 +195,8 @@ class Agent:
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
+            estimated_cost_usd=round(cost_usd, 6),
+            tokens_estimated=tokens_estimated,
             terminated_reason=reason,
             provider=last_provider_name,
             model=last_model,
@@ -220,6 +251,34 @@ class Agent:
             return json.dumps(result)
         except (TypeError, ValueError):
             return json.dumps({"result": str(result), "status": "success"})
+
+
+def _resolve_tokens(
+    response: ChatResponse,
+    messages_before_call: list[dict[str, Any]],
+    model: str,
+) -> tuple[int, int, bool]:
+    """Return (prompt, completion, estimated) token counts for one call.
+
+    Native-tools providers (Groq, OpenAI) report usage in every response and
+    we trust those numbers. Prompt-based providers (HuggingFace) often omit
+    usage entirely; in that case we tokenize the pre-call transcript and
+    the response payload ourselves with tiktoken, and flag the run so the
+    UI can tell the operator the cost is estimated.
+    """
+    if response.prompt_tokens > 0 or response.completion_tokens > 0:
+        return response.prompt_tokens, response.completion_tokens, False
+
+    prompt = count_message_tokens(messages_before_call, model)
+    completion_text = response.content or ""
+    if not completion_text and response.tool_calls:
+        # Model chose to call tools; cost it by the serialized tool-call JSON
+        # size since that's what actually came back on the wire.
+        completion_text = json.dumps(
+            [tc.model_dump() for tc in response.tool_calls]
+        )
+    completion = count_tokens(completion_text, model)
+    return prompt, completion, True
 
 
 def build_persona_system_prompt(persona_profile: dict[str, Any]) -> str:
