@@ -160,6 +160,8 @@ docker compose up --build
 | `llm_tokens_total` | Counter | `provider`, `model`, `kind` | Cumulative tokens, split by prompt vs completion |
 | `run_cost_usd` | Histogram | `persona_name`, `provider` | Per-run USD cost distribution |
 | `active_evaluations` | Gauge | — | Number of evaluations currently in progress |
+| `judge_score` | Histogram | `persona_name`, `judge_model` | LLM-as-judge overall rubric score (1-10), observed only when the judge parsed |
+| `judge_outcome_total` | Counter | `judge_model`, `outcome` | Judge invocation outcomes (`parsed` vs `unparseable`) — divide to get parse reliability |
 
 Random-mode runs report as `provider="simulator"`, `model="none"` so
 Grafana can split spend by real provider vs simulator at a glance.
@@ -207,9 +209,10 @@ rather than relying on it being pre-populated in the formatted dict.
 cd backend
 pip install -r requirements-dev.txt
 pytest tests/ -v
-# 133 tests across tools, tracker, validator, canary, security, tracing,
+# 168 tests across tools, tracker, validator, canary, security, tracing,
 # LLM providers, agent loop, traffic-engine agent integration, token
-# metering (tiktoken + pricing), and the DB cost-column migration
+# metering (tiktoken + pricing), LLM-as-judge rubric + instrumentation,
+# and the DB cost + judge column migrations
 ```
 
 ---
@@ -228,6 +231,7 @@ AgentOps-ShadowEval/
 │   ├── logging_config.py         # Structured JSON logging + request_id
 │   ├── personas.py               # Five PersonaProfile definitions
 │   ├── token_metering.py         # tiktoken counts + per-model USD pricing
+│   ├── judge.py                  # LLM-as-judge rubric scorer
 │   ├── tool_schemas.py           # OpenAI-compatible tool JSON schemas
 │   ├── tools.py                  # TOOL_REGISTRY (DB, calc, HF LLM)
 │   ├── tracing.py                # OpenTelemetry bootstrap
@@ -239,7 +243,7 @@ AgentOps-ShadowEval/
 │   ├── pyproject.toml
 │   ├── .env.example
 │   ├── Dockerfile                # Multi-stage, non-root, slim-python
-│   └── tests/                    # 133 tests (pytest + pytest-asyncio)
+│   └── tests/                    # 168 tests (pytest + pytest-asyncio)
 │
 ├── frontend/
 │   ├── src/                      # React 19 + Vite + TypeScript
@@ -389,6 +393,62 @@ What you see on the surface:
 
 To use real paid-provider prices, edit the `PRICING` dict — it's a plain
 Python table with per-model entries.
+
+---
+
+## LLM-as-Judge Rubric Scoring
+
+Every agent run can be graded by a second LLM pass that scores the
+trajectory on a four-dimension rubric: `task_completion`,
+`tool_efficiency`, `reasoning_quality`, and `hallucination_avoidance`
+— plus an overall 1-10 score and a short natural-language reasoning.
+This is the pattern every modern eval framework (Ragas, DeepEval,
+Braintrust) ships, and it answers the question "was this run actually
+good?" without needing a hand-labeled ground truth.
+
+**How it works:**
+
+1. Enable with `USE_JUDGE=True` in `.env`. The judge reuses whatever
+   provider the agent would use (Groq by default) so no extra
+   credentials are needed — on the free tier it costs $0 per grade.
+2. After each agent run completes, `judge.judge_run` sends the user
+   prompt, the ordered tool sequence, and the final answer to the
+   provider with a strict JSON-only schema prompt.
+3. The response is parsed through three strategies in order (pure JSON,
+   fenced code block, prose-wrapped balanced braces) so judge works
+   across both Groq's native JSON mode and HuggingFace-style
+   prompt-based completions. Scores are clamped to `[0, 10]` so a
+   hallucinated `"overall_score": 42` can't poison the histogram.
+4. Judge cost is tracked **separately** from agent cost on the
+   `RunResult` (`judge_cost_usd`) so dashboards can split "work done by
+   the agent" from "cost of grading it" — important at scale.
+5. A `judge_parsed` boolean distinguishes "never judged" from
+   "judge ran but we couldn't use its reply" — the UI shows "—" for
+   the former and a tooltip explaining the error for the latter.
+
+**What you see on the surface:**
+
+- `RunResult.judge_overall_score`, `.judge_dimensions`,
+  `.judge_reasoning`, `.judge_model`, `.judge_cost_usd`,
+  `.judge_parsed`, `.judge_error`.
+- `/api/v1/stats` returns `avg_judge_score`, `judge_coverage`,
+  `judge_scored_runs`, `judge_total_cost_usd`, and
+  `judge_score_by_persona` — all computed over `judge_parsed=1` rows
+  only, so failed parses don't drag the mean to zero.
+- Dashboard has an **Avg Judge Score** stat card that stays `—` until
+  the first parsed score lands.
+- Results table has a sortable **Judge** column; hovering a cell
+  reveals the full per-dimension breakdown and the judge's reasoning.
+- Compare modal shows a judge-score delta between any two runs (n/a
+  when either side wasn't judged — a `0` from an unjudged run isn't
+  comparable to a real `7`).
+- Prometheus gets `judge_score` and `judge_outcome_total`
+  (see [Prometheus Metrics](#prometheus-metrics)).
+- Each persona span gains `shadoweval.judge_overall_score`,
+  `shadoweval.judge_parsed`, `shadoweval.judge_model`, and one
+  `shadoweval.judge_dim.<dimension>` attribute per rubric dimension —
+  so a Jaeger query like `judge_dim.hallucination_avoidance < 5`
+  surfaces exactly the runs where the judge flagged fabrication risk.
 
 ---
 

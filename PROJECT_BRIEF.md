@@ -175,6 +175,7 @@ the tracer propagates automatic context across awaits.
 | `logging_config.py` | `SafeJsonFormatter`, `RequestIDMiddleware`, `setup_logging`. Switches between dev-friendly text and JSON in prod. |
 | `personas.py` | The five `PersonaProfile` dicts and lookup helpers. |
 | `token_metering.py` | Real token counting via `tiktoken` (with a char-based fallback) and a per-model USD pricing table. `estimate_cost_usd(prompt, completion, model)` is what traffic_engine and the agent use to populate `estimated_cost_usd`. |
+| `judge.py` | LLM-as-judge rubric scorer. `judge_run(provider, user_prompt, tool_sequence, final_answer)` sends the completed trajectory to the configured provider and parses a strict JSON rubric (overall + four dimensions + reasoning) back. Scores clamped to `[0, 10]`; parse failures return `JudgeScore(parsed=False)` so the run is never lost. |
 | `tool_schemas.py` | OpenAI-compatible JSON Schema descriptions of every tool in `TOOL_REGISTRY`; passed to the LLM so the model knows what it can call. |
 | `tools.py` | `TOOL_REGISTRY` of three async tools: `query_database`, `financial_calculator`, `query_llm_inference` (real HF Inference call via `router.huggingface.co/hf-inference`). |
 | `tracker.py` | `TrajectoryTracker`, `InfiniteLoopError`, `tracked_tool_call` (the instrumented wrapper that emits events + spans). |
@@ -336,6 +337,32 @@ Baseline regression rule (canary):
 - Dashboard cards for Total Cost and Total Tokens; sortable Cost column
   on the results table; cost delta on the compare modal.
 
+### LLM-as-judge rubric scoring
+- Second-pass grading of every agent run. `judge.judge_run` sends the
+  user prompt + ordered tool sequence + final answer to any
+  `LLMProvider` with a strict JSON schema prompt and parses back a
+  rubric (overall + `task_completion`, `tool_efficiency`,
+  `reasoning_quality`, `hallucination_avoidance`) with reasoning.
+- Three-strategy JSON parser (pure, fenced, balanced-brace), scores
+  clamped to `[0, 10]`, parse-failure envelope so a run is never lost.
+- Judge cost tracked **separately** from agent cost on the `RunResult`
+  (`judge_cost_usd`) so dashboards can split "work" from "grading."
+- Persisted in six new DB columns with an idempotent `PRAGMA
+  table_info` migration from the cost-era schema.
+- `/api/v1/stats` returns `avg_judge_score`, `judge_coverage`,
+  `judge_scored_runs`, `judge_total_cost_usd`,
+  `judge_score_by_persona` — all averaged over `judge_parsed=1` rows
+  only so failed parses don't drag the mean to zero.
+- Prometheus: `judge_score` histogram labeled by persona + judge model
+  (observed on parsed runs only); `judge_outcome_total` counter labeled
+  by outcome so you can graph judge parse reliability over time.
+- OTel: per-dimension span attributes
+  (`shadoweval.judge_dim.hallucination_avoidance`, etc.) make Jaeger
+  queries like "show runs where the judge flagged fabrication" trivial.
+- UI: Avg Judge Score stat card, sortable Judge column with hover
+  tooltip showing per-dimension breakdown + reasoning, judge delta on
+  the compare modal.
+
 ### UI / UX
 - React 19 + Vite dashboard with charts.
 - Light/dark theme with persisted preference.
@@ -352,7 +379,9 @@ Baseline regression rule (canary):
   `api_error_total` (Counter), `estimated_usd_cost_total` (Counter,
   labels `provider`+`model`), `llm_tokens_total` (Counter, labels
   `provider`+`model`+`kind`), `run_cost_usd` (Histogram, labels
-  `persona_name`+`provider`), `active_evaluations` (Gauge).
+  `persona_name`+`provider`), `active_evaluations` (Gauge),
+  `judge_score` (Histogram, labels `persona_name`+`judge_model`),
+  `judge_outcome_total` (Counter, labels `judge_model`+`outcome`).
 - **OpenTelemetry**: HTTP spans via `FastAPIInstrumentor`, custom spans
   `persona.<key>` and `tool.<name>`, enriched with `shadoweval.*` attributes
   (run_id, efficiency_score, hallucination_risk, latency_ms, task_completed).
@@ -386,7 +415,7 @@ Baseline regression rule (canary):
   passthrough with Upgrade/Connection headers.
 
 ### CI/CD
-- `backend-test` — pytest suite (133 tests passing) with coverage upload.
+- `backend-test` — pytest suite (168 tests passing) with coverage upload.
 - `frontend-typecheck` — `tsc --noEmit`.
 - `backend-audit` — pip-audit hard-fail.
 - `frontend-audit` — npm audit `--audit-level=high` hard-fail.
@@ -447,8 +476,11 @@ These are honest constraints. If you're asked "what would you add?" use this lis
    anonymized production transcripts. Fix: a corpus-replay persona that samples
    past user turns.
 3. **Hallucination heuristic is shallow** — it's a payload-shape check and a
-   success-rate proxy. Fix: add an LLM-as-judge pass that scores each
-   trajectory against a rubric (faithfulness, task completion, relevance).
+   success-rate proxy. The LLM-as-judge pass (`judge.py`) now gives a
+   rubric score on `hallucination_avoidance` as a second signal. Fix
+   next: wire the judge's `hallucination_avoidance < 5` runs into the
+   canary regression rule so a fabrication-prone model change gets
+   flagged automatically.
 4. **Single-tenant.** No user accounts; admin key is a single shared secret.
    Fix: OAuth (GitHub) + per-user API keys + row-level filters on the history
    table.
@@ -554,12 +586,13 @@ budget.
 "It's an evaluation harness that drives five synthetic user personas against
 a real tool-calling LLM agent (Groq native tools by default, HuggingFace
 prompt-based as fallback, swappable by one env var), scores the trajectory
-(not just the answer), tracks real tokens and USD cost per model with
-tiktoken + a per-model pricing table, streams live events to a dashboard,
-persists history in WAL-mode SQLite with a backward-compatible migration,
-exports OpenTelemetry spans and Prometheus metrics (labeled by provider +
-model), and runs a scheduled canary with regression alerts and a GitHub
-PR gate — containerized, scanned, and deployed to Vercel + Render."
+heuristically AND with a second-pass LLM-as-judge rubric (four dimensions
++ reasoning), tracks real tokens and USD cost per model with tiktoken +
+a per-model pricing table, streams live events to a dashboard, persists
+history in WAL-mode SQLite with a backward-compatible migration, exports
+OpenTelemetry spans and Prometheus metrics (labeled by provider + model
++ judge model), and runs a scheduled canary with regression alerts and
+a GitHub PR gate — containerized, scanned, and deployed to Vercel + Render."
 
 ### "Why did you build the provider abstraction yourself instead of using LangChain?"
 Three reasons. First, the contract I need is small —
@@ -609,6 +642,7 @@ agentops-shadoweval/
 │   ├── logging_config.py     # SafeJsonFormatter + RequestIDMiddleware
 │   ├── personas.py           # Five PersonaProfile dicts
 │   ├── token_metering.py     # tiktoken counts + per-model USD pricing
+│   ├── judge.py              # LLM-as-judge rubric scorer
 │   ├── tool_schemas.py       # OpenAI-compatible tool JSON schemas
 │   ├── tools.py              # TOOL_REGISTRY (DB, calc, HF LLM)
 │   ├── tracker.py            # TrajectoryTracker + tracked_tool_call
@@ -620,7 +654,7 @@ agentops-shadoweval/
 │   ├── Dockerfile            # Multi-stage, non-root, slim-python
 │   ├── .dockerignore
 │   ├── .env.example
-│   └── tests/                # 133 tests across every module incl. token_metering + db cost migration
+│   └── tests/                # 168 tests across every module incl. judge, token_metering + db cost/judge migrations
 ├── frontend/
 │   ├── src/                  # React components, hooks, utils, types
 │   ├── Dockerfile            # nginx-unprivileged
