@@ -394,6 +394,9 @@ body {
 .score-bar-fill { height: 100%; border-radius: 2px; transition: width 0.5s ease; }
 .score-text { font-size: 13px; min-width: 18px; font-weight: 600; }
 
+.judge-score { font-size: 13px; font-weight: 600; cursor: help; }
+.judge-score--empty { color: var(--text-muted); font-weight: 400; cursor: default; }
+
 .tools-cell { display: flex; flex-wrap: wrap; gap: 4px; }
 .tool-chip {
   font-size: 10px; color: var(--text-muted);

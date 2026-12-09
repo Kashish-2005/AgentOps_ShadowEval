@@ -54,6 +54,18 @@ export interface RunResult {
   agent_final_answer?: string | null;
   estimated_cost_usd?: number;
   tokens_estimated?: boolean;
+  // LLM-as-judge rubric. Only set when USE_JUDGE was on at run time and
+  // the judge produced a parseable response. judge_parsed=false with no
+  // judge_error means "judge was never run"; judge_parsed=false WITH a
+  // judge_error means "judge was called but we could not use the reply".
+  judge_overall_score?: number;
+  judge_dimensions?: Record<string, number>;
+  judge_reasoning?: string;
+  judge_model?: string;
+  judge_latency_ms?: number;
+  judge_cost_usd?: number;
+  judge_parsed?: boolean;
+  judge_error?: string | null;
   _timestamp?: string;
   _persisted?: boolean;
 }
@@ -77,6 +89,12 @@ export interface EvaluationRecord {
   completion_tokens?: number;
   agent_provider?: string;
   agent_model?: string;
+  judge_overall_score?: number;
+  judge_dimensions?: Record<string, number>;
+  judge_reasoning?: string;
+  judge_model?: string;
+  judge_cost_usd?: number;
+  judge_parsed?: boolean;
   timestamp: string;
 }
 
@@ -92,6 +110,11 @@ export interface DashboardStats {
   total_tokens?: number;
   cost_by_persona?: Record<string, number>;
   cost_by_model?: Record<string, number>;
+  avg_judge_score?: number;
+  judge_coverage?: number;
+  judge_scored_runs?: number;
+  judge_total_cost_usd?: number;
+  judge_score_by_persona?: Record<string, number>;
 }
 
 export type ToastType = "success" | "error" | "warning" | "info";

@@ -85,6 +85,12 @@ export function CompareModal({ open, a, b, onClose }: CompareModalProps) {
   const tokensDelta = numericDelta(left.tokens, right.tokens);
   const costDelta = numericDelta(left.cost_usd, right.cost_usd);
   const successDelta = numericDelta(left.success_rate, right.success_rate);
+  // Judge delta only makes sense when BOTH sides have a parsed score; a
+  // 0 from an unjudged run is not comparable to a real 7.
+  const bothJudged = left.judge_parsed && right.judge_parsed;
+  const judgeDelta = bothJudged
+    ? numericDelta(left.judge_score, right.judge_score)
+    : null;
   const seq = diffSequences(left.tool_sequence, right.tool_sequence);
 
   return (
@@ -173,6 +179,42 @@ export function CompareModal({ open, a, b, onClose }: CompareModalProps) {
               </dd>
               <dd className="compare-delta">
                 <DeltaBadge delta={costDelta} lowerIsBetter={true} unit=" USD" />
+              </dd>
+            </div>
+
+            <div className="compare-row">
+              <dt>Judge score</dt>
+              <dd
+                className="mono"
+                title={
+                  left.judge_parsed
+                    ? left.judge_reasoning || left.judge_model
+                    : "not judged"
+                }
+              >
+                {left.judge_parsed ? `${left.judge_score.toFixed(1)}/10` : "—"}
+              </dd>
+              <dd
+                className="mono"
+                title={
+                  right.judge_parsed
+                    ? right.judge_reasoning || right.judge_model
+                    : "not judged"
+                }
+              >
+                {right.judge_parsed ? `${right.judge_score.toFixed(1)}/10` : "—"}
+              </dd>
+              <dd className="compare-delta">
+                {judgeDelta ? (
+                  <DeltaBadge delta={judgeDelta} lowerIsBetter={false} />
+                ) : (
+                  <span
+                    className="delta-badge delta-badge--flat"
+                    title="Need parsed judge scores on both sides to compare"
+                  >
+                    · n/a
+                  </span>
+                )}
               </dd>
             </div>
 

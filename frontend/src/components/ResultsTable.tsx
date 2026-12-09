@@ -12,7 +12,14 @@ import {
 } from "../utils/format";
 
 type Row = RunResult | EvaluationRecord;
-type SortKey = "persona" | "latency" | "tokens" | "score" | "risk" | "cost";
+type SortKey =
+  | "persona"
+  | "latency"
+  | "tokens"
+  | "score"
+  | "risk"
+  | "cost"
+  | "judge";
 type SortDir = "asc" | "desc";
 
 function isRecord(r: Row): r is EvaluationRecord {
@@ -53,9 +60,42 @@ function getModel(r: Row): string {
     ? r.agent_model ?? ""
     : r.agent_model ?? "";
 }
+function getJudgeScore(r: Row): number {
+  const s = isRecord(r) ? r.judge_overall_score : r.judge_overall_score;
+  return s ?? 0;
+}
+function getJudgeParsed(r: Row): boolean {
+  return (isRecord(r) ? r.judge_parsed : r.judge_parsed) ?? false;
+}
+function getJudgeDimensions(r: Row): Record<string, number> {
+  return (isRecord(r) ? r.judge_dimensions : r.judge_dimensions) ?? {};
+}
+function getJudgeReasoning(r: Row): string {
+  return (isRecord(r) ? r.judge_reasoning : r.judge_reasoning) ?? "";
+}
+function getJudgeModel(r: Row): string {
+  return (isRecord(r) ? r.judge_model : r.judge_model) ?? "";
+}
 
 function rowKey(r: Row): string {
   return isRecord(r) ? `rec-${r.id}` : `run-${(r as RunResult).run_id}`;
+}
+
+// Composes a multi-line tooltip the browser renders natively on hover.
+// Keeps the UI flat (no popover state) while still surfacing every
+// rubric dimension + reasoning, so a reviewer can spot WHY the judge
+// gave a low score without opening a modal.
+function _buildJudgeTooltip(r: Row): string {
+  const dims = getJudgeDimensions(r);
+  const parts: string[] = [];
+  const model = getJudgeModel(r);
+  if (model) parts.push(`Judge: ${model}`);
+  for (const [k, v] of Object.entries(dims)) {
+    parts.push(`${k.replace(/_/g, " ")}: ${Number(v).toFixed(1)}`);
+  }
+  const reasoning = getJudgeReasoning(r);
+  if (reasoning) parts.push("", reasoning);
+  return parts.join("\n");
 }
 
 interface ResultsTableProps {
@@ -114,6 +154,12 @@ export function ResultsTable({ results, onDelete, onCompare }: ResultsTableProps
       bv = m[getRisk(b)] ?? 0;
     }
     if (sortKey === "cost") { av = getCost(a); bv = getCost(b); }
+    if (sortKey === "judge") {
+      // Unparsed judge rows sort as -1 so they float to the bottom in
+      // descending order (where "high judge score" is the interesting end).
+      av = getJudgeParsed(a) ? getJudgeScore(a) : -1;
+      bv = getJudgeParsed(b) ? getJudgeScore(b) : -1;
+    }
     if (sortKey === "persona") {
       return sortDir === "asc"
         ? getPersonaName(a).localeCompare(getPersonaName(b))
@@ -204,6 +250,7 @@ export function ResultsTable({ results, onDelete, onCompare }: ResultsTableProps
               <th><SortBtn col="tokens" label="Tokens" /></th>
               <th><SortBtn col="cost" label="Cost" /></th>
               <th><SortBtn col="score" label="Score" /></th>
+              <th><SortBtn col="judge" label="Judge" /></th>
               <th><SortBtn col="risk" label="Risk" /></th>
               <th>Loop</th>
               <th>Tools</th>
@@ -287,6 +334,24 @@ export function ResultsTable({ results, onDelete, onCompare }: ResultsTableProps
                           {score}
                         </span>
                       </div>
+                    </td>
+                    <td>
+                      {getJudgeParsed(row) ? (
+                        <span
+                          className="judge-score mono"
+                          style={{ color: getScoreColor(getJudgeScore(row)) }}
+                          title={_buildJudgeTooltip(row)}
+                        >
+                          {getJudgeScore(row).toFixed(1)}
+                        </span>
+                      ) : (
+                        <span
+                          className="judge-score judge-score--empty mono"
+                          title="Judge did not run for this evaluation"
+                        >
+                          —
+                        </span>
+                      )}
                     </td>
                     <td>
                       <span

@@ -197,6 +197,18 @@ export default function App() {
       icon: "T",
       index: 5,
     },
+    {
+      // Judge coverage is more honest than raw score when few runs are
+      // scored. Show the score in the main slot; put coverage underneath.
+      label: "Avg Judge Score",
+      value:
+        stats && stats.judge_scored_runs && stats.judge_scored_runs > 0
+          ? (stats.avg_judge_score ?? 0).toFixed(1)
+          : "—",
+      unit: stats?.judge_scored_runs ? "/ 10" : "",
+      icon: "J",
+      index: 6,
+    },
   ];
 
   const allRows = useMemo(() => [...results, ...history], [results, history]);

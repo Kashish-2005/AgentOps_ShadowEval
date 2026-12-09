@@ -22,6 +22,10 @@ export interface ComparableFields {
   tool_sequence: string[];
   notes: string[];
   risk_factors: string[];
+  judge_score: number;
+  judge_parsed: boolean;
+  judge_model: string;
+  judge_reasoning: string;
   timestamp: string;
   source: "run" | "record";
 }
@@ -44,6 +48,10 @@ export function normalize(r: ComparableRow): ComparableFields {
       tool_sequence: r.tool_sequence,
       notes: r.notes,
       risk_factors: r.risk_factors,
+      judge_score: r.judge_overall_score ?? 0,
+      judge_parsed: r.judge_parsed ?? false,
+      judge_model: r.judge_model ?? "",
+      judge_reasoning: r.judge_reasoning ?? "",
       timestamp: r.timestamp,
       source: "record",
     };
@@ -64,6 +72,10 @@ export function normalize(r: ComparableRow): ComparableFields {
     tool_sequence: r.tool_sequence,
     notes: r.evaluation.notes,
     risk_factors: r.evaluation.risk_factors,
+    judge_score: r.judge_overall_score ?? 0,
+    judge_parsed: r.judge_parsed ?? false,
+    judge_model: r.judge_model ?? "",
+    judge_reasoning: r.judge_reasoning ?? "",
     timestamp: r._timestamp ?? "",
     source: "run",
   };
