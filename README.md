@@ -88,7 +88,8 @@ graph TD
 
 **Backend:** Python 3.11, FastAPI, Pydantic v2, aiosqlite (WAL), aiohttp,
 prometheus-client, python-json-logger, slowapi, APScheduler, OpenTelemetry
-(API/SDK/OTLP + FastAPI instrumentation).
+(API/SDK/OTLP + FastAPI instrumentation), tiktoken for real token counting
+and per-model USD cost estimation.
 
 **Agent runtime:** Groq Cloud (`llama-3.3-70b-versatile`, native OpenAI-
 compatible tool calling) with HuggingFace Inference as a prompt-based
@@ -151,12 +152,17 @@ docker compose up --build
 
 ## Prometheus Metrics
 
-| Metric | Type | Description |
-|--------|------|-------------|
-| agent_execution_latency_seconds | Histogram | End-to-end latency per persona run, labeled by persona |
-| api_error_total | Counter | Total API errors, labeled by error type and endpoint |
-| estimated_usd_cost_total | Gauge | Cumulative estimated USD cost based on token usage |
-| active_evaluations | Gauge | Number of evaluations currently in progress |
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `agent_execution_latency_seconds` | Histogram | `persona_name` | End-to-end latency per persona run |
+| `api_error_total` | Counter | `error_type`, `endpoint` | Total API errors |
+| `estimated_usd_cost_total` | Counter | `provider`, `model` | Cumulative USD spent, split by provider + model |
+| `llm_tokens_total` | Counter | `provider`, `model`, `kind` | Cumulative tokens, split by prompt vs completion |
+| `run_cost_usd` | Histogram | `persona_name`, `provider` | Per-run USD cost distribution |
+| `active_evaluations` | Gauge | — | Number of evaluations currently in progress |
+
+Random-mode runs report as `provider="simulator"`, `model="none"` so
+Grafana can split spend by real provider vs simulator at a glance.
 
 ---
 
@@ -201,8 +207,9 @@ rather than relying on it being pre-populated in the formatted dict.
 cd backend
 pip install -r requirements-dev.txt
 pytest tests/ -v
-# 95 tests across tools, tracker, validator, canary, security, tracing,
-# LLM providers, agent loop, and traffic-engine agent integration
+# 133 tests across tools, tracker, validator, canary, security, tracing,
+# LLM providers, agent loop, traffic-engine agent integration, token
+# metering (tiktoken + pricing), and the DB cost-column migration
 ```
 
 ---
@@ -220,6 +227,7 @@ AgentOps-ShadowEval/
 │   ├── llm_providers.py          # Groq + HuggingFace provider abstraction
 │   ├── logging_config.py         # Structured JSON logging + request_id
 │   ├── personas.py               # Five PersonaProfile definitions
+│   ├── token_metering.py         # tiktoken counts + per-model USD pricing
 │   ├── tool_schemas.py           # OpenAI-compatible tool JSON schemas
 │   ├── tools.py                  # TOOL_REGISTRY (DB, calc, HF LLM)
 │   ├── tracing.py                # OpenTelemetry bootstrap
@@ -231,7 +239,7 @@ AgentOps-ShadowEval/
 │   ├── pyproject.toml
 │   ├── .env.example
 │   ├── Dockerfile                # Multi-stage, non-root, slim-python
-│   └── tests/                    # 95 tests (pytest + pytest-asyncio)
+│   └── tests/                    # 133 tests (pytest + pytest-asyncio)
 │
 ├── frontend/
 │   ├── src/                      # React 19 + Vite + TypeScript
@@ -335,6 +343,52 @@ Each `RunResult` now carries `agent_mode`, `agent_provider`, `agent_model`,
 `agent_iterations`, `agent_terminated_reason`, and token counts
 (`agent_prompt_tokens`, `agent_completion_tokens`, `agent_total_tokens`)
 so the UI can show "agent mode on" with per-run provenance.
+
+---
+
+## Cost + Token Tracking
+
+Every evaluation emits real token counts and a real USD cost — not a
+random simulated number. The pipeline:
+
+1. **Native-tools providers** (Groq, OpenAI) return `prompt_tokens` and
+   `completion_tokens` in every response. The agent trusts those.
+2. **Prompt-based providers** (HuggingFace) often omit usage. The agent
+   falls back to [`tiktoken`](https://github.com/openai/tiktoken) and
+   tokenizes both the pre-call transcript (via
+   `count_message_tokens`) and the response body itself. Runs that used
+   the fallback are flagged with `tokens_estimated=True` so the UI can
+   show "~estimated" on the cost cell.
+3. Cost is looked up from
+   [`backend/token_metering.py`](backend/token_metering.py)'s `PRICING`
+   table — a per-million-token rate for each supported model, keyed
+   case-insensitively. Groq's free tier is modeled as `$0`; OpenAI,
+   Anthropic, and HuggingFace are set to their published list prices.
+   Unknown models fall back to `gpt-4o-mini` rates so cost telemetry is
+   **never silently zero**.
+4. Random-mode runs still produce a real token count by tokenizing the
+   mock tool payloads with tiktoken — they're just priced at the
+   fallback rate, so random runs show as "simulator" on the dashboard
+   and in Prometheus.
+
+What you see on the surface:
+
+- `RunResult.estimated_cost_usd`, `.agent_total_tokens`, `.agent_model`,
+  `.agent_provider`, `.tokens_estimated` returned on every evaluation.
+- `/api/v1/stats` returns `total_cost_usd`, `avg_cost_per_run_usd`,
+  `total_tokens`, `cost_by_persona`, `cost_by_model`.
+- Dashboard shows **Total Cost** and **Total Tokens** stat cards.
+- Results table has a sortable **Cost** column; the model name appears
+  on hover.
+- Compare modal shows a cost delta (lower is better) between any two
+  runs — great for "did this model change blow up our bill?".
+- Prometheus gets per-provider / per-model counters and a per-run cost
+  histogram. See [Prometheus Metrics](#prometheus-metrics).
+- Each persona span gains `shadoweval.total_tokens` and
+  `shadoweval.estimated_cost_usd` attributes in OpenTelemetry.
+
+To use real paid-provider prices, edit the `PRICING` dict — it's a plain
+Python table with per-model entries.
 
 ---
 

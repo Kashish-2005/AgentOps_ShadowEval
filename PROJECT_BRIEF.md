@@ -174,6 +174,7 @@ the tracer propagates automatic context across awaits.
 | `llm_providers.py` | `LLMProvider` abstract base, `GroqProvider` (native OpenAI-compatible tool calling), `HuggingFaceProvider` (prompt-based parser with fenced-JSON + balanced-brace fallback). `get_provider()` factory reads settings. |
 | `logging_config.py` | `SafeJsonFormatter`, `RequestIDMiddleware`, `setup_logging`. Switches between dev-friendly text and JSON in prod. |
 | `personas.py` | The five `PersonaProfile` dicts and lookup helpers. |
+| `token_metering.py` | Real token counting via `tiktoken` (with a char-based fallback) and a per-model USD pricing table. `estimate_cost_usd(prompt, completion, model)` is what traffic_engine and the agent use to populate `estimated_cost_usd`. |
 | `tool_schemas.py` | OpenAI-compatible JSON Schema descriptions of every tool in `TOOL_REGISTRY`; passed to the LLM so the model knows what it can call. |
 | `tools.py` | `TOOL_REGISTRY` of three async tools: `query_database`, `financial_calculator`, `query_llm_inference` (real HF Inference call via `router.huggingface.co/hf-inference`). |
 | `tracker.py` | `TrajectoryTracker`, `InfiniteLoopError`, `tracked_tool_call` (the instrumented wrapper that emits events + spans). |
@@ -324,6 +325,17 @@ Baseline regression rule (canary):
 - Loop detection with configurable threshold.
 - Payload-shape hallucination heuristic.
 
+### Cost + token tracking
+- Real token counts from provider responses when available; tiktoken
+  fallback (with character-based last resort) when not.
+- Per-model USD pricing table (Groq free-tier, OpenAI, Anthropic, HF).
+  Unknown models fall back to a gpt-4o-mini rate so cost is never silently $0.
+- Persisted per run alongside `agent_model` so cost history survives.
+- Aggregated in `/api/v1/stats`: `total_cost_usd`, `avg_cost_per_run_usd`,
+  `cost_by_persona`, `cost_by_model`.
+- Dashboard cards for Total Cost and Total Tokens; sortable Cost column
+  on the results table; cost delta on the compare modal.
+
 ### UI / UX
 - React 19 + Vite dashboard with charts.
 - Light/dark theme with persisted preference.
@@ -337,8 +349,10 @@ Baseline regression rule (canary):
 
 ### Observability
 - **Prometheus**: `agent_execution_latency_seconds` (Histogram),
-  `api_error_total` (Counter), `estimated_usd_cost_total` (Gauge),
-  `active_evaluations` (Gauge).
+  `api_error_total` (Counter), `estimated_usd_cost_total` (Counter,
+  labels `provider`+`model`), `llm_tokens_total` (Counter, labels
+  `provider`+`model`+`kind`), `run_cost_usd` (Histogram, labels
+  `persona_name`+`provider`), `active_evaluations` (Gauge).
 - **OpenTelemetry**: HTTP spans via `FastAPIInstrumentor`, custom spans
   `persona.<key>` and `tool.<name>`, enriched with `shadoweval.*` attributes
   (run_id, efficiency_score, hallucination_risk, latency_ms, task_completed).
@@ -372,7 +386,7 @@ Baseline regression rule (canary):
   passthrough with Upgrade/Connection headers.
 
 ### CI/CD
-- `backend-test` — pytest suite (51 tests passing) with coverage upload.
+- `backend-test` — pytest suite (133 tests passing) with coverage upload.
 - `frontend-typecheck` — `tsc --noEmit`.
 - `backend-audit` — pip-audit hard-fail.
 - `frontend-audit` — npm audit `--audit-level=high` hard-fail.
@@ -438,13 +452,14 @@ These are honest constraints. If you're asked "what would you add?" use this lis
 4. **Single-tenant.** No user accounts; admin key is a single shared secret.
    Fix: OAuth (GitHub) + per-user API keys + row-level filters on the history
    table.
-5. **No cost ceiling.** `agent_total_tokens` is now real on the agent side,
-   but `estimated_usd_cost_total` is still a gauge, not a kill switch. Fix:
-   a `monthly_budget_usd` setting that short-circuits the Agent provider
-   when exceeded.
-6. **No model-version pinning in the canary result.** Regression alerts tell
-   you *that* behavior changed, not *why*. Fix: persist `agent_model` into
-   `EvaluationRecord` alongside efficiency.
+5. **Cost is tracked but not capped.** Real USD accounting ships — but
+   there's no kill switch when a run budget is exceeded. Fix: a
+   `monthly_budget_usd` setting that short-circuits the Agent provider
+   and returns an advisory `cost_cap_exceeded` termination reason.
+6. **Canary doesn't gate on cost regression yet.** Model-version
+   changes now persist via `agent_model`, so a per-model baseline is
+   straightforward; the regression rule just doesn't read it. Fix: add
+   "cost per run doubled" as a regression trigger.
 7. **WebSocket auth is open.** Anyone who can reach the host can subscribe.
    Fix: optional admin-key on the WS upgrade path.
 8. **Frontend has no auth.** Admin-key modal is a convenience, not a real
@@ -539,10 +554,12 @@ budget.
 "It's an evaluation harness that drives five synthetic user personas against
 a real tool-calling LLM agent (Groq native tools by default, HuggingFace
 prompt-based as fallback, swappable by one env var), scores the trajectory
-(not just the answer), streams live events to a dashboard, persists history
-in WAL-mode SQLite, exports OpenTelemetry spans and Prometheus metrics, and
-runs a scheduled canary with regression alerts and a GitHub PR gate —
-containerized, scanned, and deployed to Vercel + Render."
+(not just the answer), tracks real tokens and USD cost per model with
+tiktoken + a per-model pricing table, streams live events to a dashboard,
+persists history in WAL-mode SQLite with a backward-compatible migration,
+exports OpenTelemetry spans and Prometheus metrics (labeled by provider +
+model), and runs a scheduled canary with regression alerts and a GitHub
+PR gate — containerized, scanned, and deployed to Vercel + Render."
 
 ### "Why did you build the provider abstraction yourself instead of using LangChain?"
 Three reasons. First, the contract I need is small —
@@ -591,6 +608,7 @@ agentops-shadoweval/
 │   ├── llm_providers.py      # Groq + HuggingFace provider abstraction
 │   ├── logging_config.py     # SafeJsonFormatter + RequestIDMiddleware
 │   ├── personas.py           # Five PersonaProfile dicts
+│   ├── token_metering.py     # tiktoken counts + per-model USD pricing
 │   ├── tool_schemas.py       # OpenAI-compatible tool JSON schemas
 │   ├── tools.py              # TOOL_REGISTRY (DB, calc, HF LLM)
 │   ├── tracker.py            # TrajectoryTracker + tracked_tool_call
@@ -602,7 +620,7 @@ agentops-shadoweval/
 │   ├── Dockerfile            # Multi-stage, non-root, slim-python
 │   ├── .dockerignore
 │   ├── .env.example
-│   └── tests/                # 95 tests: tools, tracker, validator, canary, security, tracing, llm_providers, agent, traffic_engine_agent
+│   └── tests/                # 133 tests across every module incl. token_metering + db cost migration
 ├── frontend/
 │   ├── src/                  # React components, hooks, utils, types
 │   ├── Dockerfile            # nginx-unprivileged
