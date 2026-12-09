@@ -54,6 +54,15 @@ class EvaluationRecord(BaseModel):
     completion_tokens: int = 0
     agent_provider: str = ""
     agent_model: str = ""
+    # LLM-as-judge rubric score. Only populated when USE_JUDGE was on at
+    # run time and the judge successfully parsed. judge_dimensions is a
+    # JSON dict on disk; we materialize it here as dict[str, float].
+    judge_overall_score: float = 0.0
+    judge_dimensions: dict[str, float] = Field(default_factory=dict)
+    judge_reasoning: str = ""
+    judge_model: str = ""
+    judge_cost_usd: float = 0.0
+    judge_parsed: bool = False
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     model_config = ConfigDict(from_attributes=True)
@@ -115,7 +124,13 @@ async def init_db() -> None:
         prompt_tokens        INTEGER NOT NULL DEFAULT 0,
         completion_tokens    INTEGER NOT NULL DEFAULT 0,
         agent_provider       TEXT    NOT NULL DEFAULT '',
-        agent_model          TEXT    NOT NULL DEFAULT ''
+        agent_model          TEXT    NOT NULL DEFAULT '',
+        judge_overall_score  REAL    NOT NULL DEFAULT 0.0,
+        judge_dimensions     TEXT    NOT NULL DEFAULT '{}',
+        judge_reasoning      TEXT    NOT NULL DEFAULT '',
+        judge_model          TEXT    NOT NULL DEFAULT '',
+        judge_cost_usd       REAL    NOT NULL DEFAULT 0.0,
+        judge_parsed         INTEGER NOT NULL DEFAULT 0
     );
     """
     # Columns added after initial schema shipped. Each tuple is
@@ -128,6 +143,12 @@ async def init_db() -> None:
         ("completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
         ("agent_provider", "TEXT NOT NULL DEFAULT ''"),
         ("agent_model", "TEXT NOT NULL DEFAULT ''"),
+        ("judge_overall_score", "REAL NOT NULL DEFAULT 0.0"),
+        ("judge_dimensions", "TEXT NOT NULL DEFAULT '{}'"),
+        ("judge_reasoning", "TEXT NOT NULL DEFAULT ''"),
+        ("judge_model", "TEXT NOT NULL DEFAULT ''"),
+        ("judge_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+        ("judge_parsed", "INTEGER NOT NULL DEFAULT 0"),
     ]
 
     try:
@@ -181,8 +202,10 @@ async def insert_evaluation(record: EvaluationRecord) -> int:
         success_rate, loop_detected, risk, risk_factors, tool_sequence,
         task_completed, notes, timestamp,
         estimated_cost_usd, prompt_tokens, completion_tokens,
-        agent_provider, agent_model
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        agent_provider, agent_model,
+        judge_overall_score, judge_dimensions, judge_reasoning,
+        judge_model, judge_cost_usd, judge_parsed
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
     try:
         async with get_db() as db:
@@ -207,6 +230,12 @@ async def insert_evaluation(record: EvaluationRecord) -> int:
                     record.completion_tokens,
                     record.agent_provider,
                     record.agent_model,
+                    record.judge_overall_score,
+                    json.dumps(record.judge_dimensions),
+                    record.judge_reasoning,
+                    record.judge_model,
+                    record.judge_cost_usd,
+                    1 if record.judge_parsed else 0,
                 ),
             )
             await db.commit()
@@ -228,6 +257,14 @@ def _map_row_to_record(row: aiosqlite.Row) -> EvaluationRecord:
     def _get(key: str, default: Any) -> Any:
         return row[key] if key in keys else default
 
+    raw_judge_dims = _get("judge_dimensions", "{}") or "{}"
+    try:
+        judge_dims = json.loads(raw_judge_dims)
+        if not isinstance(judge_dims, dict):
+            judge_dims = {}
+    except (json.JSONDecodeError, TypeError):
+        judge_dims = {}
+
     return EvaluationRecord(
         id=row["id"],
         persona=row["persona"],
@@ -247,6 +284,12 @@ def _map_row_to_record(row: aiosqlite.Row) -> EvaluationRecord:
         completion_tokens=int(_get("completion_tokens", 0) or 0),
         agent_provider=_get("agent_provider", "") or "",
         agent_model=_get("agent_model", "") or "",
+        judge_overall_score=float(_get("judge_overall_score", 0.0) or 0.0),
+        judge_dimensions=judge_dims,
+        judge_reasoning=_get("judge_reasoning", "") or "",
+        judge_model=_get("judge_model", "") or "",
+        judge_cost_usd=float(_get("judge_cost_usd", 0.0) or 0.0),
+        judge_parsed=bool(_get("judge_parsed", 0) or 0),
         timestamp=datetime.fromisoformat(row["timestamp"]),
     )
 
@@ -339,6 +382,11 @@ async def get_stats() -> dict[str, Any]:
                     "total_tokens": 0,
                     "cost_by_persona": {},
                     "cost_by_model": {},
+                    "avg_judge_score": 0.0,
+                    "judge_coverage": 0.0,
+                    "judge_scored_runs": 0,
+                    "judge_total_cost_usd": 0.0,
+                    "judge_score_by_persona": {},
                 }
 
             # Averages
@@ -402,6 +450,29 @@ async def get_stats() -> dict[str, Any]:
                     async for r in cur
                 }
 
+            # Judge aggregates. judge_parsed=1 marks the subset of rows whose
+            # rubric score is trustworthy; averaging across unparsed rows
+            # would pull the mean to zero and hide real behavior.
+            async with db.execute(
+                "SELECT COUNT(*) AS n, "
+                "       COALESCE(AVG(judge_overall_score), 0.0) AS avg_score, "
+                "       COALESCE(SUM(judge_cost_usd), 0.0) AS judge_cost "
+                "FROM evaluations WHERE judge_parsed = 1"
+            ) as cur:
+                row = await cur.fetchone()
+                scored_runs = int(row["n"] or 0)
+                avg_judge = float(row["avg_score"] or 0.0)
+                judge_total_cost = float(row["judge_cost"] or 0.0)
+
+            async with db.execute(
+                "SELECT persona, AVG(judge_overall_score) AS avg_score "
+                "FROM evaluations WHERE judge_parsed = 1 GROUP BY persona"
+            ) as cur:
+                judge_score_by_persona = {
+                    r["persona"]: round(float(r["avg_score"] or 0.0), 2)
+                    async for r in cur
+                }
+
             return {
                 "total_runs": total,
                 "avg_efficiency": avg_eff,
@@ -414,6 +485,11 @@ async def get_stats() -> dict[str, Any]:
                 "total_tokens": total_tokens,
                 "cost_by_persona": cost_by_persona,
                 "cost_by_model": cost_by_model,
+                "avg_judge_score": round(avg_judge, 2),
+                "judge_coverage": round(scored_runs / total, 3) if total else 0.0,
+                "judge_scored_runs": scored_runs,
+                "judge_total_cost_usd": round(judge_total_cost, 6),
+                "judge_score_by_persona": judge_score_by_persona,
             }
     except aiosqlite.Error as e:
         raise DatabaseError(f"Failed to fetch stats: {e}")

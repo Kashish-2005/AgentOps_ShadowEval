@@ -267,6 +267,12 @@ def _run_result_to_record(result: RunResult) -> EvaluationRecord:
         completion_tokens=result.agent_completion_tokens,
         agent_provider=result.agent_provider,
         agent_model=result.agent_model,
+        judge_overall_score=result.judge_overall_score,
+        judge_dimensions=result.judge_dimensions,
+        judge_reasoning=result.judge_reasoning,
+        judge_model=result.judge_model,
+        judge_cost_usd=result.judge_cost_usd,
+        judge_parsed=result.judge_parsed,
     )
 
 
