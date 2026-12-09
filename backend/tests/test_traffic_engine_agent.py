@@ -217,3 +217,53 @@ async def test_custom_prompt_uses_agent_when_flag_enabled(
     )
     assert result.agent_mode is True
     assert result.agent_final_answer == "Direct answer."
+
+
+@pytest.mark.asyncio
+async def test_agent_mode_surfaces_cost_on_runresult(
+    enable_agent_mode: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cost + token estimation must propagate from Agent into RunResult."""
+    provider = ScriptedProvider(
+        [
+            ChatResponse(
+                content="done",
+                finish_reason="stop",
+                prompt_tokens=1_000_000,
+                completion_tokens=0,
+                total_tokens=1_000_000,
+                model="gpt-4o-mini",
+                provider="scripted",
+            )
+        ]
+    )
+    _inject_provider(monkeypatch, provider)
+    semaphore = asyncio.Semaphore(1)
+    result = await traffic_engine.run_persona(
+        persona=PERSONAS["power_user"],
+        semaphore=semaphore,
+        persona_key="power_user",
+    )
+    # gpt-4o-mini @ $0.15/M prompt * 1M = $0.15
+    assert result.estimated_cost_usd == 0.15
+    assert result.agent_total_tokens == 1_000_000
+    assert result.tokens_estimated is False
+
+
+@pytest.mark.asyncio
+async def test_random_mode_produces_nonzero_tokens_via_tiktoken(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Random mode no longer uses random integers for tokens — real tiktoken count."""
+    monkeypatch.setattr(traffic_engine.settings, "USE_REAL_AGENT", False)
+    semaphore = asyncio.Semaphore(1)
+    result = await traffic_engine.run_persona(
+        persona=PERSONAS["power_user"],
+        semaphore=semaphore,
+        persona_key="power_user",
+    )
+    assert result.simulated_token_count > 0
+    # Cost falls back to gpt-4o-mini rate for unknown models.
+    assert result.estimated_cost_usd >= 0.0
+    assert result.tokens_estimated is True

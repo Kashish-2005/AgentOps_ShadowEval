@@ -56,9 +56,27 @@ api_error_total = Counter(
     "Total API errors",
     ["error_type", "endpoint"],
 )
-estimated_usd_cost_total = Gauge(
+# Cumulative USD cost across every run, labeled by provider + model so
+# dashboards can split "how much did Groq cost" vs "how much did OpenAI cost".
+estimated_usd_cost_total = Counter(
     "estimated_usd_cost_total",
-    "Cumulative estimated USD cost (mocked)",
+    "Cumulative estimated USD cost from real token usage",
+    ["provider", "model"],
+)
+# Cumulative token usage, same labels.
+llm_tokens_total = Counter(
+    "llm_tokens_total",
+    "Cumulative LLM tokens consumed",
+    ["provider", "model", "kind"],  # kind: "prompt" | "completion"
+)
+# Per-run cost distribution. Buckets chosen so the free Groq tier (always
+# $0) and typical paid-tier runs ($0.001-$1) are both visible on a Grafana
+# heatmap.
+run_cost_usd = Histogram(
+    "run_cost_usd",
+    "USD cost of one evaluation run",
+    ["persona_name", "provider"],
+    buckets=[0.0, 0.0001, 0.001, 0.01, 0.1, 1.0, 10.0],
 )
 active_evaluations = Gauge(
     "active_evaluations",
@@ -248,11 +266,37 @@ def _run_result_to_record(result: RunResult) -> EvaluationRecord:
 
 
 def _update_metrics(result: RunResult) -> None:
+    """Record a RunResult into every Prometheus series.
+
+    Labels are chosen so Grafana can slice by persona (which trajectories
+    cost the most?), by provider (how much did we spend on Groq this week?),
+    and by prompt-vs-completion (where's the token budget going?).
+    """
     agent_execution_latency.labels(
         persona_name=result.persona_name
     ).observe(result.latency_ms / 1000.0)
-    cost = result.simulated_token_count * settings.ESTIMATED_COST_PER_TOKEN_USD
-    estimated_usd_cost_total.inc(cost)
+
+    # Prefer the real agent_model when available; fall back to a stable
+    # "simulator" label for random-mode runs so series keep rotating.
+    provider_label = result.agent_provider or "simulator"
+    model_label = result.agent_model or "none"
+
+    estimated_usd_cost_total.labels(
+        provider=provider_label,
+        model=model_label,
+    ).inc(result.estimated_cost_usd)
+    run_cost_usd.labels(
+        persona_name=result.persona_name,
+        provider=provider_label,
+    ).observe(result.estimated_cost_usd)
+    if result.agent_prompt_tokens:
+        llm_tokens_total.labels(
+            provider=provider_label, model=model_label, kind="prompt"
+        ).inc(result.agent_prompt_tokens)
+    if result.agent_completion_tokens:
+        llm_tokens_total.labels(
+            provider=provider_label, model=model_label, kind="completion"
+        ).inc(result.agent_completion_tokens)
 
 
 # ── Routes ───────────────────────────────────────────────────────────────────

@@ -20,6 +20,7 @@ from agent import Agent, AgentResult, build_persona_system_prompt
 from config import settings
 from llm_providers import ProviderError, get_provider
 from personas import PersonaProfile
+from token_metering import count_tokens, estimate_cost_usd
 from tools import TOOL_REGISTRY
 from tracker import TrajectoryTracker, tracked_tool_call, InfiniteLoopError
 from validator import evaluate, EvaluationReport
@@ -57,6 +58,11 @@ class RunResult(BaseModel):
     agent_completion_tokens: int = 0
     agent_total_tokens: int = 0
     agent_final_answer: str | None = None
+    # Real USD cost of this run. Non-zero whenever we have provider usage
+    # OR a tiktoken fallback — in random mode this is a tiktoken-derived
+    # estimate of the mock tool payloads routed through the pricing table.
+    estimated_cost_usd: float = 0.0
+    tokens_estimated: bool = False
 
 
 async def run_persona(
@@ -168,8 +174,24 @@ async def run_persona(
                 loop_detected=loop_detected,
             )
 
-            token_base = 1000 if "verbose" in persona["query_style"] else 200
-            simulated_tokens = token_base + random.randint(50, 500)
+            # Token accounting. When the agent ran, we trust its numbers
+            # (real provider usage OR a tiktoken fallback). When random
+            # mode ran, we score the mock tool payloads with tiktoken against
+            # the fallback model so the dashboard still shows a believable
+            # cost for the simulator rather than a random integer.
+            if agent_result is not None:
+                simulated_tokens = agent_result.total_tokens or 0
+                run_cost_usd = agent_result.estimated_cost_usd
+                tokens_were_estimated = agent_result.tokens_estimated
+            else:
+                simulated_tokens = _estimate_random_mode_tokens(tracker)
+                # In random mode we don't have a model name, so cost is
+                # computed against the fallback rate. It's still a real
+                # number tied to actual tool-payload size, not noise.
+                run_cost_usd = estimate_cost_usd(
+                    simulated_tokens, 0, model=""
+                )
+                tokens_were_estimated = True
 
             logger.info(f"Completed run for persona: {persona['name']}")
 
@@ -184,6 +206,8 @@ async def run_persona(
             span.set_attribute("shadoweval.tool_calls", len(tool_sequence))
             span.set_attribute("shadoweval.latency_ms", total_latency_ms)
             span.set_attribute("shadoweval.task_completed", eval_report.task_completed)
+            span.set_attribute("shadoweval.total_tokens", simulated_tokens)
+            span.set_attribute("shadoweval.estimated_cost_usd", run_cost_usd)
 
             await emit_run_completed(
                 run_id=run_id,
@@ -221,7 +245,30 @@ async def run_persona(
                     agent_result.total_tokens if agent_result else 0
                 ),
                 agent_final_answer=agent_result.content if agent_result else None,
+                estimated_cost_usd=round(run_cost_usd, 6),
+                tokens_estimated=tokens_were_estimated,
             )
+
+
+def _estimate_random_mode_tokens(tracker: TrajectoryTracker) -> int:
+    """Rough token count for a random-mode run.
+
+    Tokenizes every tool invocation's input payload against the fallback
+    model so the dashboard's "total tokens" stat moves with real work rather
+    than a random integer. Kept loose on purpose — the real agent path is
+    the authoritative source; random mode is a simulator.
+    """
+    total = 0
+    for log in tracker.get_logs():
+        try:
+            import json
+
+            payload_text = json.dumps(log.input_payload, default=str)
+        except (TypeError, ValueError):
+            payload_text = str(log.input_payload)
+        total += count_tokens(payload_text) + count_tokens(log.tool_name)
+    # Add a small baseline so a zero-call run doesn't report 0 everywhere.
+    return total + 20
 
 
 async def _run_random_mode(
