@@ -82,6 +82,22 @@ active_evaluations = Gauge(
     "active_evaluations",
     "Number of evaluations currently running",
 )
+# Rubric score distribution per persona, from the LLM-as-judge pass. Only
+# observed when judge_parsed=True so unparsed attempts don't poison the
+# histogram with zeros.
+judge_score = Histogram(
+    "judge_score",
+    "LLM-as-judge overall rubric score (1-10) per run",
+    ["persona_name", "judge_model"],
+    buckets=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+)
+# Tracks how many runs had the judge actually produce a usable score vs
+# how many tried and failed to parse. The ratio is the judge's reliability.
+judge_outcome_total = Counter(
+    "judge_outcome_total",
+    "Judge invocation outcomes",
+    ["judge_model", "outcome"],  # outcome: "parsed" | "unparseable" | "skipped"
+)
 
 logger = get_logger(__name__)
 
@@ -308,6 +324,26 @@ def _update_metrics(result: RunResult) -> None:
         llm_tokens_total.labels(
             provider=provider_label, model=model_label, kind="completion"
         ).inc(result.agent_completion_tokens)
+
+    # Judge metrics. The outcome counter always fires so a Grafana panel
+    # can show parse reliability over time; the score histogram only fires
+    # on parsed runs so the distribution isn't skewed by zeros.
+    judge_model_label = result.judge_model or "none"
+    if result.judge_parsed:
+        judge_score.labels(
+            persona_name=result.persona_name,
+            judge_model=judge_model_label,
+        ).observe(result.judge_overall_score)
+        judge_outcome_total.labels(
+            judge_model=judge_model_label, outcome="parsed"
+        ).inc()
+    elif result.judge_error:
+        # An error with no parse means the judge was called but failed.
+        judge_outcome_total.labels(
+            judge_model=judge_model_label, outcome="unparseable"
+        ).inc()
+    # judge was never invoked (USE_JUDGE off, or random mode, or agent
+    # error): no counter bump — "skipped" state is the absence of events.
 
 
 # ── Routes ───────────────────────────────────────────────────────────────────

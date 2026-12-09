@@ -208,6 +208,18 @@ async def run_persona(
                     judge_score.overall_score,
                 )
                 span.set_attribute("shadoweval.judge_parsed", judge_score.parsed)
+                span.set_attribute(
+                    "shadoweval.judge_model", judge_score.model or ""
+                )
+                span.set_attribute(
+                    "shadoweval.judge_cost_usd", judge_score.estimated_cost_usd
+                )
+                # Per-dimension scores as separate attributes so Jaeger can
+                # filter runs by e.g. "hallucination_avoidance < 5".
+                for dim_name, dim_score in judge_score.dimensions.items():
+                    span.set_attribute(
+                        f"shadoweval.judge_dim.{dim_name}", dim_score
+                    )
 
             # Token accounting. When the agent ran, we trust its numbers
             # (real provider usage OR a tiktoken fallback). When random
