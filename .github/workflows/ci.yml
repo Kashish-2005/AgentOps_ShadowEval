@@ -23,6 +23,11 @@ jobs:
       - name: Install dependencies
         run: pip install -r backend/requirements-dev.txt
 
+      - name: Pre-warm tiktoken encoding
+        # tiktoken fetches cl100k_base from the OpenAI blob CDN on first use;
+        # doing it once up-front keeps a flaky CDN response from failing tests.
+        run: python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
+
       - name: Run tests
         run: cd backend && pytest tests/ -v --tb=short --cov=. --cov-report=xml
 
