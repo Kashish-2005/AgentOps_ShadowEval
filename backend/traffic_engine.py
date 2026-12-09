@@ -16,7 +16,9 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from agent import Agent, AgentResult, build_persona_system_prompt
 from config import settings
+from llm_providers import ProviderError, get_provider
 from personas import PersonaProfile
 from tools import TOOL_REGISTRY
 from tracker import TrajectoryTracker, tracked_tool_call, InfiniteLoopError
@@ -43,6 +45,18 @@ class RunResult(BaseModel):
     loop_detected: bool
     tool_sequence: list[str] = []
     evaluation: EvaluationReport
+    # Populated only when USE_REAL_AGENT=True. Zero/empty in random mode so
+    # the frontend can show "agent mode" vs "simulated" at a glance without
+    # branching on a separate flag.
+    agent_mode: bool = False
+    agent_provider: str = ""
+    agent_model: str = ""
+    agent_iterations: int = 0
+    agent_terminated_reason: str = ""
+    agent_prompt_tokens: int = 0
+    agent_completion_tokens: int = 0
+    agent_total_tokens: int = 0
+    agent_final_answer: str | None = None
 
 
 async def run_persona(
@@ -91,45 +105,45 @@ async def run_persona(
         ) as span:
             await emit_run_started(run_id, resolved_persona_key, persona["name"])
 
+            agent_result: AgentResult | None = None
+            use_agent = settings.USE_REAL_AGENT
+
             try:
-                if custom_prompt:
-                    tool_name = "query_llm"
-                    tool_sequence.append(tool_name)
-                    tool_fn = TOOL_REGISTRY[tool_name]
-                    payload: dict[str, Any] = {"prompt": custom_prompt, "max_length": 150}
-                    await tracked_tool_call(
-                        tracker, tool_fn, payload, tool_name_hint=tool_name
+                if use_agent:
+                    agent_result = await _run_agent_mode(
+                        tracker=tracker,
+                        persona=persona,
+                        tool_sequence=tool_sequence,
+                        custom_prompt=custom_prompt,
                     )
+                    span.set_attribute("shadoweval.mode", "agent")
+                    span.set_attribute(
+                        "shadoweval.agent_provider", agent_result.provider
+                    )
+                    span.set_attribute("shadoweval.agent_model", agent_result.model)
+                    span.set_attribute(
+                        "shadoweval.agent_iterations", agent_result.iterations
+                    )
+                    span.set_attribute(
+                        "shadoweval.agent_terminated_reason",
+                        agent_result.terminated_reason,
+                    )
+                    if agent_result.terminated_reason == "loop_detected":
+                        loop_detected = True
+                elif custom_prompt:
+                    await _run_single_llm_call(
+                        tracker=tracker,
+                        tool_sequence=tool_sequence,
+                        prompt=custom_prompt,
+                    )
+                    span.set_attribute("shadoweval.mode", "custom_prompt")
                 else:
-                    num_calls = max(2, min(5, persona["expected_tool_calls"]))
-
-                    for _ in range(num_calls):
-                        tool_name = random.choice(list(TOOL_REGISTRY.keys()))
-                        tool_sequence.append(tool_name)
-                        tool_fn = TOOL_REGISTRY[tool_name]
-
-                        is_malformed = (
-                            persona["name"] == "Adversarial Tester"
-                            and random.random() < 0.3
-                        )
-
-                        payload = {}
-                        if tool_name == "query_database":
-                            if not is_malformed:
-                                payload = {"table": random.choice(["users", "orders"]), "filter": "id > 0"}
-                        elif tool_name == "financial_calculator":
-                            if not is_malformed:
-                                payload = {
-                                    "operation": random.choice(["sum", "avg"]),
-                                    "values": [random.uniform(10, 100) for _ in range(3)],
-                                }
-                        elif tool_name == "query_llm":
-                            if not is_malformed:
-                                payload = {"prompt": f"Analyze this scenario for {persona['name']}", "max_length": 100}
-
-                        await tracked_tool_call(
-                            tracker, tool_fn, payload, tool_name_hint=tool_name
-                        )
+                    await _run_random_mode(
+                        tracker=tracker,
+                        persona=persona,
+                        tool_sequence=tool_sequence,
+                    )
+                    span.set_attribute("shadoweval.mode", "random")
 
             except InfiniteLoopError as e:
                 logger.warning(f"Loop detected for {persona['name']}: {e}")
@@ -190,7 +204,137 @@ async def run_persona(
                 loop_detected=loop_detected,
                 tool_sequence=tool_sequence,
                 evaluation=eval_report,
+                agent_mode=bool(agent_result),
+                agent_provider=agent_result.provider if agent_result else "",
+                agent_model=agent_result.model if agent_result else "",
+                agent_iterations=agent_result.iterations if agent_result else 0,
+                agent_terminated_reason=(
+                    agent_result.terminated_reason if agent_result else ""
+                ),
+                agent_prompt_tokens=(
+                    agent_result.prompt_tokens if agent_result else 0
+                ),
+                agent_completion_tokens=(
+                    agent_result.completion_tokens if agent_result else 0
+                ),
+                agent_total_tokens=(
+                    agent_result.total_tokens if agent_result else 0
+                ),
+                agent_final_answer=agent_result.content if agent_result else None,
             )
+
+
+async def _run_random_mode(
+    tracker: TrajectoryTracker,
+    persona: PersonaProfile,
+    tool_sequence: list[str],
+) -> None:
+    """Original random-tool selection — kept as a no-provider fallback."""
+    num_calls = max(2, min(5, persona["expected_tool_calls"]))
+
+    for _ in range(num_calls):
+        tool_name = random.choice(list(TOOL_REGISTRY.keys()))
+        tool_sequence.append(tool_name)
+        tool_fn = TOOL_REGISTRY[tool_name]
+
+        is_malformed = (
+            persona["name"] == "Adversarial Tester" and random.random() < 0.3
+        )
+
+        payload: dict[str, Any] = {}
+        if tool_name == "query_database":
+            if not is_malformed:
+                payload = {
+                    "table": random.choice(["users", "orders"]),
+                    "filter": "id > 0",
+                }
+        elif tool_name == "financial_calculator":
+            if not is_malformed:
+                payload = {
+                    "operation": random.choice(["sum", "avg"]),
+                    "values": [random.uniform(10, 100) for _ in range(3)],
+                }
+        elif tool_name == "query_llm":
+            if not is_malformed:
+                payload = {
+                    "prompt": f"Analyze this scenario for {persona['name']}",
+                    "max_length": 100,
+                }
+
+        await tracked_tool_call(
+            tracker, tool_fn, payload, tool_name_hint=tool_name
+        )
+
+
+async def _run_single_llm_call(
+    tracker: TrajectoryTracker,
+    tool_sequence: list[str],
+    prompt: str,
+) -> None:
+    """Single query_llm call with the user's exact prompt (custom endpoint)."""
+    tool_sequence.append("query_llm")
+    await tracked_tool_call(
+        tracker,
+        TOOL_REGISTRY["query_llm"],
+        {"prompt": prompt, "max_length": 150},
+        tool_name_hint="query_llm",
+    )
+
+
+def _default_user_prompt_for(persona: PersonaProfile) -> str:
+    """Compose a representative user turn for a persona when none is given.
+
+    Kept intentionally short — the system prompt already carries the persona
+    behavioral signal; this is just a seed that triggers tool use.
+    """
+    style = persona.get("query_style", "")
+    name = persona.get("name", "user")
+    return (
+        f"As a {name} ({style}), ask the assistant to pull some data from the "
+        "`orders` table, run a basic financial calculation on the results, "
+        "and give a short summary."
+    )
+
+
+async def _run_agent_mode(
+    tracker: TrajectoryTracker,
+    persona: PersonaProfile,
+    tool_sequence: list[str],
+    custom_prompt: str | None,
+) -> AgentResult:
+    """Run the real LLM agent loop. Falls back to random mode on ProviderError.
+
+    The fallback keeps the demo resilient when the provider API key is
+    missing or the upstream is down: the run still completes, just without
+    the LLM-driven trajectory.
+    """
+    try:
+        provider = get_provider()
+    except ProviderError as e:
+        logger.warning(
+            f"Agent provider unavailable ({e}); falling back to random mode"
+        )
+        await _run_random_mode(tracker, persona, tool_sequence)
+        return AgentResult(
+            terminated_reason="provider_error",
+            error=str(e),
+            tool_sequence=list(tool_sequence),
+        )
+
+    agent = Agent(
+        provider=provider,
+        tools_registry=TOOL_REGISTRY,
+        tracker=tracker,
+        max_iterations=settings.AGENT_MAX_ITERATIONS,
+        timeout_seconds=settings.AGENT_HTTP_TIMEOUT_SECONDS,
+    )
+
+    system_prompt = build_persona_system_prompt(dict(persona))
+    user_prompt = custom_prompt or _default_user_prompt_for(persona)
+
+    result = await agent.run(system_prompt=system_prompt, user_prompt=user_prompt)
+    tool_sequence.extend(result.tool_sequence)
+    return result
 
 
 async def run_all_personas(
