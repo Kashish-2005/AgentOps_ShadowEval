@@ -47,6 +47,13 @@ class EvaluationRecord(BaseModel):
     tool_sequence: list[str] = []
     task_completed: bool
     notes: list[str]
+    # Cost + token breakdown. Defaults keep old rows backward-compatible
+    # when read: the migration backfills everything to 0 / "".
+    estimated_cost_usd: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    agent_provider: str = ""
+    agent_model: str = ""
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     model_config = ConfigDict(from_attributes=True)
@@ -103,12 +110,40 @@ async def init_db() -> None:
         tool_sequence        TEXT    NOT NULL DEFAULT '[]',
         task_completed       INTEGER NOT NULL,
         notes                TEXT    NOT NULL,
-        timestamp            TEXT    NOT NULL
+        timestamp            TEXT    NOT NULL,
+        estimated_cost_usd   REAL    NOT NULL DEFAULT 0.0,
+        prompt_tokens        INTEGER NOT NULL DEFAULT 0,
+        completion_tokens    INTEGER NOT NULL DEFAULT 0,
+        agent_provider       TEXT    NOT NULL DEFAULT '',
+        agent_model          TEXT    NOT NULL DEFAULT ''
     );
     """
+    # Columns added after initial schema shipped. Each tuple is
+    # (name, column DDL fragment). Applied idempotently via PRAGMA so a
+    # fresh install from the CREATE above and an old DB being upgraded
+    # both end up identical.
+    _MIGRATIONS: list[tuple[str, str]] = [
+        ("estimated_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+        ("prompt_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("agent_provider", "TEXT NOT NULL DEFAULT ''"),
+        ("agent_model", "TEXT NOT NULL DEFAULT ''"),
+    ]
+
     try:
         async with get_db() as db:
             await db.execute(query)
+            # Backfill missing columns on an existing DB. SQLite has no
+            # "ALTER TABLE ADD COLUMN IF NOT EXISTS", so we check the live
+            # schema via PRAGMA and skip columns that already exist.
+            async with db.execute("PRAGMA table_info(evaluations)") as cur:
+                existing_cols = {row[1] async for row in cur}
+            for col_name, col_ddl in _MIGRATIONS:
+                if col_name not in existing_cols:
+                    await db.execute(
+                        f"ALTER TABLE evaluations ADD COLUMN {col_name} {col_ddl}"
+                    )
+                    logger.info(f"Migration: added column {col_name!r}")
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_evaluations_timestamp "
                 "ON evaluations (timestamp DESC)"
@@ -116,6 +151,10 @@ async def init_db() -> None:
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_evaluations_persona "
                 "ON evaluations (persona)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_evaluations_agent_model "
+                "ON evaluations (agent_model)"
             )
             await db.commit()
         logger.info(f"Database initialized successfully at: {DB_PATH}")
@@ -138,10 +177,12 @@ async def insert_evaluation(record: EvaluationRecord) -> int:
     """
     query = """
     INSERT INTO evaluations (
-        persona, persona_display_name, latency_ms, tokens, efficiency_score, 
+        persona, persona_display_name, latency_ms, tokens, efficiency_score,
         success_rate, loop_detected, risk, risk_factors, tool_sequence,
-        task_completed, notes, timestamp
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        task_completed, notes, timestamp,
+        estimated_cost_usd, prompt_tokens, completion_tokens,
+        agent_provider, agent_model
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
     try:
         async with get_db() as db:
@@ -161,6 +202,11 @@ async def insert_evaluation(record: EvaluationRecord) -> int:
                     1 if record.task_completed else 0,
                     json.dumps(record.notes),
                     record.timestamp.isoformat(),
+                    record.estimated_cost_usd,
+                    record.prompt_tokens,
+                    record.completion_tokens,
+                    record.agent_provider,
+                    record.agent_model,
                 ),
             )
             await db.commit()
@@ -170,7 +216,18 @@ async def insert_evaluation(record: EvaluationRecord) -> int:
 
 
 def _map_row_to_record(row: aiosqlite.Row) -> EvaluationRecord:
-    """Helper to convert a sqlite3.Row into an EvaluationRecord."""
+    """Helper to convert a sqlite3.Row into an EvaluationRecord.
+
+    Reads the cost/token/provider columns via ``row.keys()`` guards so very
+    old rows persisted before the migration (hypothetically) would still
+    deserialize as 0 / "". After the migration these should always be
+    present, but the defensive read costs nothing.
+    """
+    keys = set(row.keys())
+
+    def _get(key: str, default: Any) -> Any:
+        return row[key] if key in keys else default
+
     return EvaluationRecord(
         id=row["id"],
         persona=row["persona"],
@@ -185,6 +242,11 @@ def _map_row_to_record(row: aiosqlite.Row) -> EvaluationRecord:
         tool_sequence=json.loads(row["tool_sequence"]),
         task_completed=bool(row["task_completed"]),
         notes=json.loads(row["notes"]),
+        estimated_cost_usd=float(_get("estimated_cost_usd", 0.0) or 0.0),
+        prompt_tokens=int(_get("prompt_tokens", 0) or 0),
+        completion_tokens=int(_get("completion_tokens", 0) or 0),
+        agent_provider=_get("agent_provider", "") or "",
+        agent_model=_get("agent_model", "") or "",
         timestamp=datetime.fromisoformat(row["timestamp"]),
     )
 
@@ -272,6 +334,11 @@ async def get_stats() -> dict[str, Any]:
                     "loop_detection_rate": 0.0,
                     "risk_distribution": {"low": 0, "medium": 0, "high": 0},
                     "runs_by_persona": {},
+                    "total_cost_usd": 0.0,
+                    "avg_cost_per_run_usd": 0.0,
+                    "total_tokens": 0,
+                    "cost_by_persona": {},
+                    "cost_by_model": {},
                 }
 
             # Averages
@@ -305,6 +372,36 @@ async def get_stats() -> dict[str, Any]:
                 rows = await cur.fetchall()
                 runs_by_persona = {r["persona"]: r["count"] for r in rows}
 
+            # Cost + token aggregates. SUM returns NULL on empty filter;
+            # coalesce to 0 so the JSON never contains None.
+            async with db.execute(
+                "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost, "
+                "       COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens "
+                "FROM evaluations"
+            ) as cur:
+                row = await cur.fetchone()
+                total_cost = float(row["total_cost"] or 0.0)
+                total_tokens = int(row["total_tokens"] or 0)
+
+            async with db.execute(
+                "SELECT persona, COALESCE(SUM(estimated_cost_usd), 0.0) AS cost "
+                "FROM evaluations GROUP BY persona"
+            ) as cur:
+                cost_by_persona = {
+                    r["persona"]: round(float(r["cost"] or 0.0), 6)
+                    async for r in cur
+                }
+
+            async with db.execute(
+                "SELECT COALESCE(NULLIF(agent_model, ''), 'simulator') AS model, "
+                "       COALESCE(SUM(estimated_cost_usd), 0.0) AS cost "
+                "FROM evaluations GROUP BY model"
+            ) as cur:
+                cost_by_model = {
+                    r["model"]: round(float(r["cost"] or 0.0), 6)
+                    async for r in cur
+                }
+
             return {
                 "total_runs": total,
                 "avg_efficiency": avg_eff,
@@ -312,6 +409,11 @@ async def get_stats() -> dict[str, Any]:
                 "loop_detection_rate": round(loop_count / total, 3) if total > 0 else 0.0,
                 "risk_distribution": risk_dist,
                 "runs_by_persona": runs_by_persona,
+                "total_cost_usd": round(total_cost, 6),
+                "avg_cost_per_run_usd": round(total_cost / total, 6) if total else 0.0,
+                "total_tokens": total_tokens,
+                "cost_by_persona": cost_by_persona,
+                "cost_by_model": cost_by_model,
             }
     except aiosqlite.Error as e:
         raise DatabaseError(f"Failed to fetch stats: {e}")

@@ -262,6 +262,11 @@ def _run_result_to_record(result: RunResult) -> EvaluationRecord:
         tool_sequence=result.tool_sequence,
         notes=result.evaluation.notes,
         risk_factors=result.evaluation.risk_factors,
+        estimated_cost_usd=result.estimated_cost_usd,
+        prompt_tokens=result.agent_prompt_tokens,
+        completion_tokens=result.agent_completion_tokens,
+        agent_provider=result.agent_provider,
+        agent_model=result.agent_model,
     )
 
 
