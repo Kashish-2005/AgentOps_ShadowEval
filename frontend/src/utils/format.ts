@@ -47,3 +47,17 @@ export function getScoreColor(score: number): string {
 export function getScoreWidth(score: number): string {
   return `${(score / 10) * 100}%`;
 }
+
+export function formatCostUsd(usd: number | undefined | null): string {
+  if (!usd || usd <= 0) return "$0.00";
+  if (usd < 0.001) return "<$0.001";
+  if (usd < 1) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(2)}`;
+}
+
+export function formatTokens(n: number | undefined | null): string {
+  if (!n || n <= 0) return "0";
+  if (n < 1000) return String(n);
+  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
+  return `${(n / 1_000_000).toFixed(2)}M`;
+}

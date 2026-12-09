@@ -11,6 +11,7 @@ import {
 import {
   formatLatency,
   formatTimestamp,
+  formatCostUsd,
   getRiskColor,
   getRiskBg,
 } from "../utils/format";
@@ -82,6 +83,7 @@ export function CompareModal({ open, a, b, onClose }: CompareModalProps) {
   const scoreDelta = numericDelta(left.score, right.score);
   const latencyDelta = numericDelta(left.latency_ms, right.latency_ms);
   const tokensDelta = numericDelta(left.tokens, right.tokens);
+  const costDelta = numericDelta(left.cost_usd, right.cost_usd);
   const successDelta = numericDelta(left.success_rate, right.success_rate);
   const seq = diffSequences(left.tool_sequence, right.tool_sequence);
 
@@ -158,6 +160,19 @@ export function CompareModal({ open, a, b, onClose }: CompareModalProps) {
               <dd className="mono">{right.tokens.toLocaleString()}</dd>
               <dd className="compare-delta">
                 <DeltaBadge delta={tokensDelta} lowerIsBetter={true} />
+              </dd>
+            </div>
+
+            <div className="compare-row">
+              <dt>Cost (USD)</dt>
+              <dd className="mono" title={left.agent_model || "simulator"}>
+                {formatCostUsd(left.cost_usd)}
+              </dd>
+              <dd className="mono" title={right.agent_model || "simulator"}>
+                {formatCostUsd(right.cost_usd)}
+              </dd>
+              <dd className="compare-delta">
+                <DeltaBadge delta={costDelta} lowerIsBetter={true} unit=" USD" />
               </dd>
             </div>
 

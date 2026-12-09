@@ -13,6 +13,8 @@ export interface ComparableFields {
   score: number;
   latency_ms: number;
   tokens: number;
+  cost_usd: number;
+  agent_model: string;
   risk: string;
   loop_detected: boolean;
   task_completed: boolean;
@@ -33,6 +35,8 @@ export function normalize(r: ComparableRow): ComparableFields {
       score: r.efficiency_score,
       latency_ms: r.latency_ms,
       tokens: r.tokens,
+      cost_usd: r.estimated_cost_usd ?? 0,
+      agent_model: r.agent_model ?? "",
       risk: r.hallucination_risk,
       loop_detected: r.loop_detected,
       task_completed: r.task_completed,
@@ -51,6 +55,8 @@ export function normalize(r: ComparableRow): ComparableFields {
     score: r.evaluation.efficiency_score,
     latency_ms: r.latency_ms,
     tokens: r.simulated_token_count,
+    cost_usd: r.estimated_cost_usd ?? 0,
+    agent_model: r.agent_model ?? "",
     risk: r.evaluation.hallucination_risk,
     loop_detected: r.loop_detected,
     task_completed: r.evaluation.task_completed,

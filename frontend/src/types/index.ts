@@ -52,6 +52,8 @@ export interface RunResult {
   agent_completion_tokens?: number;
   agent_total_tokens?: number;
   agent_final_answer?: string | null;
+  estimated_cost_usd?: number;
+  tokens_estimated?: boolean;
   _timestamp?: string;
   _persisted?: boolean;
 }
@@ -70,6 +72,11 @@ export interface EvaluationRecord {
   tool_sequence: string[];
   notes: string[];
   risk_factors: string[];
+  estimated_cost_usd?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  agent_provider?: string;
+  agent_model?: string;
   timestamp: string;
 }
 
@@ -80,6 +87,11 @@ export interface DashboardStats {
   loop_detection_rate: number;
   risk_distribution: Record<string, number>;
   runs_by_persona: Record<string, number>;
+  total_cost_usd?: number;
+  avg_cost_per_run_usd?: number;
+  total_tokens?: number;
+  cost_by_persona?: Record<string, number>;
+  cost_by_model?: Record<string, number>;
 }
 
 export type ToastType = "success" | "error" | "warning" | "info";

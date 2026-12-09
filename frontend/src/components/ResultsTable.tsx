@@ -4,6 +4,7 @@ import type { RunResult, EvaluationRecord } from "../types";
 import {
   formatLatency,
   formatTimestamp,
+  formatCostUsd,
   getRiskColor,
   getRiskBg,
   getScoreColor,
@@ -11,7 +12,7 @@ import {
 } from "../utils/format";
 
 type Row = RunResult | EvaluationRecord;
-type SortKey = "persona" | "latency" | "tokens" | "score" | "risk";
+type SortKey = "persona" | "latency" | "tokens" | "score" | "risk" | "cost";
 type SortDir = "asc" | "desc";
 
 function isRecord(r: Row): r is EvaluationRecord {
@@ -41,6 +42,16 @@ function getTimestamp(r: Row): string {
 }
 function getTools(r: Row): string[] {
   return r.tool_sequence;
+}
+function getCost(r: Row): number {
+  return isRecord(r)
+    ? r.estimated_cost_usd ?? 0
+    : r.estimated_cost_usd ?? 0;
+}
+function getModel(r: Row): string {
+  return isRecord(r)
+    ? r.agent_model ?? ""
+    : r.agent_model ?? "";
 }
 
 function rowKey(r: Row): string {
@@ -102,6 +113,7 @@ export function ResultsTable({ results, onDelete, onCompare }: ResultsTableProps
       av = m[getRisk(a)] ?? 0;
       bv = m[getRisk(b)] ?? 0;
     }
+    if (sortKey === "cost") { av = getCost(a); bv = getCost(b); }
     if (sortKey === "persona") {
       return sortDir === "asc"
         ? getPersonaName(a).localeCompare(getPersonaName(b))
@@ -190,6 +202,7 @@ export function ResultsTable({ results, onDelete, onCompare }: ResultsTableProps
               <th><SortBtn col="persona" label="Persona" /></th>
               <th><SortBtn col="latency" label="Latency" /></th>
               <th><SortBtn col="tokens" label="Tokens" /></th>
+              <th><SortBtn col="cost" label="Cost" /></th>
               <th><SortBtn col="score" label="Score" /></th>
               <th><SortBtn col="risk" label="Risk" /></th>
               <th>Loop</th>
@@ -243,6 +256,18 @@ export function ResultsTable({ results, onDelete, onCompare }: ResultsTableProps
                     </td>
                     <td>
                       <span className="mono">{getTokens(row).toLocaleString()}</span>
+                    </td>
+                    <td>
+                      <span
+                        className="mono cell-cost"
+                        title={
+                          getModel(row)
+                            ? `Model: ${getModel(row)}`
+                            : "Simulated / unknown model"
+                        }
+                      >
+                        {formatCostUsd(getCost(row))}
+                      </span>
                     </td>
                     <td>
                       <div className="score-bar-wrap">

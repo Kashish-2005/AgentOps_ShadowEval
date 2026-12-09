@@ -21,7 +21,7 @@ import {
   setAdminKey,
   clearAdminKey,
 } from "./utils/api";
-import { formatLatency } from "./utils/format";
+import { formatLatency, formatCostUsd, formatTokens } from "./utils/format";
 import type {
   RunResult,
   EvaluationRecord,
@@ -184,6 +184,18 @@ export default function App() {
       icon: "🔄",
       highlight: stats ? stats.loop_detection_rate > 0.3 : false,
       index: 3,
+    },
+    {
+      label: "Total Cost",
+      value: stats ? formatCostUsd(stats.total_cost_usd) : "—",
+      icon: "$",
+      index: 4,
+    },
+    {
+      label: "Total Tokens",
+      value: stats ? formatTokens(stats.total_tokens) : "—",
+      icon: "T",
+      index: 5,
     },
   ];
 
