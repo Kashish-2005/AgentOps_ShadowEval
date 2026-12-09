@@ -38,6 +38,27 @@ class Settings(BaseSettings):
     USE_REAL_LLM: bool = False
     HUGGINGFACE_API_KEY: str = ""
     HUGGINGFACE_MODEL: str = "facebook/bart-large-cnn"
+    # Model used when the agent loop runs against HuggingFace. Must be an
+    # instruction-tuned model that reliably emits JSON for tool calls.
+    HUGGINGFACE_AGENT_MODEL: str = "mistralai/Mistral-7B-Instruct-v0.3"
+
+    # ── Real agent loop ────────────────────────────────────────────────────
+    # When True, traffic_engine runs a real LLM agent loop (plan → tool call →
+    # observe → repeat) instead of selecting tools at random. Requires the
+    # chosen provider's API key to be set.
+    USE_REAL_AGENT: bool = False
+    # Provider: "groq" (fastest, native tool calling) or "huggingface"
+    # (prompt-based tool calling fallback).
+    LLM_PROVIDER: Literal["groq", "huggingface"] = "groq"
+    # Hard stop on the agent loop so a confused model can't spin forever.
+    AGENT_MAX_ITERATIONS: int = 6
+    # Timeout for each individual provider HTTP call, in seconds.
+    AGENT_HTTP_TIMEOUT_SECONDS: int = 20
+
+    # Groq Cloud — free tier at console.groq.com. Native tool calling,
+    # OpenAI-compatible endpoint, fastest open-model inference available.
+    GROQ_API_KEY: str = ""
+    GROQ_MODEL: str = "llama-3.3-70b-versatile"
 
     ADMIN_API_KEY: str = "change-this-in-production"
 
