@@ -209,10 +209,12 @@ rather than relying on it being pre-populated in the formatted dict.
 cd backend
 pip install -r requirements-dev.txt
 pytest tests/ -v
-# 168 tests across tools, tracker, validator, canary, security, tracing,
-# LLM providers, agent loop, traffic-engine agent integration, token
-# metering (tiktoken + pricing), LLM-as-judge rubric + instrumentation,
-# and the DB cost + judge column migrations
+# 215 tests across tools, tracker, validator, canary, security, tracing,
+# LLM providers (including per-run model override + ModelSpec), agent
+# loop, traffic-engine agent integration, token metering (tiktoken +
+# pricing), LLM-as-judge rubric + instrumentation, the DB cost + judge
+# column migrations, dataset-driven benchmarking (HotpotQA loader, F1/EM
+# grading, leaderboard aggregation, dataset-run lifecycle)
 ```
 
 ---
@@ -232,18 +234,20 @@ AgentOps-ShadowEval/
 │   ├── personas.py               # Five PersonaProfile definitions
 │   ├── token_metering.py         # tiktoken counts + per-model USD pricing
 │   ├── judge.py                  # LLM-as-judge rubric scorer
+│   ├── benchmarks.py             # HotpotQA-style loader + EM/F1 grading
+│   ├── datasets_data/            # Curated benchmark JSONs
 │   ├── tool_schemas.py           # OpenAI-compatible tool JSON schemas
-│   ├── tools.py                  # TOOL_REGISTRY (DB, calc, HF LLM)
+│   ├── tools.py                  # TOOL_REGISTRY (DB, calc, HF LLM, wiki)
 │   ├── tracing.py                # OpenTelemetry bootstrap
 │   ├── tracker.py                # TrajectoryTracker + loop detection
-│   ├── traffic_engine.py         # run_persona / run_all_personas
+│   ├── traffic_engine.py         # run_persona + benchmark runner
 │   ├── validator.py              # EvaluationReport scoring
 │   ├── requirements.txt
 │   ├── requirements-dev.txt
 │   ├── pyproject.toml
 │   ├── .env.example
 │   ├── Dockerfile                # Multi-stage, non-root, slim-python
-│   └── tests/                    # 168 tests (pytest + pytest-asyncio)
+│   └── tests/                    # 215 tests (pytest + pytest-asyncio)
 │
 ├── frontend/
 │   ├── src/                      # React 19 + Vite + TypeScript
@@ -393,6 +397,65 @@ What you see on the surface:
 
 To use real paid-provider prices, edit the `PRICING` dict — it's a plain
 Python table with per-model entries.
+
+---
+
+## Dataset-Driven Model Leaderboard
+
+Pit multiple LLMs against a public-dataset-style benchmark and get a
+ranked leaderboard. One `POST /api/v1/evaluate/dataset` call runs
+`N` samples through every model in the roster, grades each answer with
+exact-match + token-overlap F1 against the ground truth, scores the
+trajectory with the LLM-as-judge rubric, and returns a sorted table —
+F1 as the headline metric, cost as the tiebreak so cheaper-better wins.
+
+**The benchmark:** `backend/datasets_data/hotpot_sample.json` ships 15
+hand-curated multi-hop QA samples in HotpotQA's schema — each question
+requires reading 2+ supporting paragraphs to answer. The loader is
+HotpotQA-compatible, so the same code can be pointed at the real dev
+set without changes. Samples span `comparison` ("which is taller: X or
+Y?") and `bridge` ("the director of Y also directed what 1975 film?")
+types, so single-hop retrieval models visibly underperform multi-hop
+reasoners on the leaderboard.
+
+**The tool:** `search_wiki(title)` is registered alongside the other
+tools and returns Wikipedia-style paragraphs. For dataset runs, each
+sample installs its own supporting paragraphs via a `ContextVar` — so
+the agent gets exactly the facts needed for its current question and
+can't accidentally get help from a different sample's context. Outside
+a dataset run the context is empty and `search_wiki` returns a
+structured error, so the tool is safe to leave registered globally.
+
+**The runner:**
+
+1. `POST /api/v1/evaluate/dataset` with `{"benchmark": "hotpot", "n": 5}`
+   (admin-protected, 1/min rate-limited). Omit `models` to use the
+   default roster from `LEADERBOARD_MODELS` in `config.py`, or pass a
+   list of `"provider:model:display_name"` strings to override.
+2. The runner builds one `LLMProvider` per model via `build_provider`,
+   seeds a deterministic sample selection, and fans out
+   `N samples × K models` under one `dataset_run_id`.
+3. Each (sample × model) run reuses the same Agent + judge pipeline as
+   the regular evaluate endpoint, so cost, token, OTel trace, and
+   Prometheus instrumentation are identical to a persona run.
+4. Every outcome persists to a `dataset_results` row keyed by
+   `dataset_run_id`. The `/api/v1/leaderboard/{run_id}` endpoint reads
+   them back as a ranked `LeaderboardRow[]` — one row per model with
+   `avg_f1`, `exact_match_rate`, `avg_latency_ms`, `total_cost_usd`,
+   `avg_judge_score`, and `judge_scored` (null when zero samples
+   parsed, so the UI can render "—" instead of a misleading 0.0).
+
+**On the dashboard:** the Model Leaderboard panel sits below the
+results table. Pick a benchmark, pick N, hit Run — the ranked table
+fills in as the pass completes. A "Past runs" dropdown lets you jump
+back to any previous leaderboard run without rerunning it.
+
+**Why this matters for the demo:** it's the difference between saying
+"I built an agent harness" and "I benchmarked `llama-3.3-70b` vs
+`llama-3.1-8b` vs `gemma2-9b` on HotpotQA-shaped multi-hop QA and the
+70B won on F1 but the 8B was 10× cheaper for the same grade." A
+reviewer gets one screenshot that answers "does this thing actually
+work" and "can you measure what you built?" at the same time.
 
 ---
 

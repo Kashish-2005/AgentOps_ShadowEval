@@ -176,8 +176,9 @@ the tracer propagates automatic context across awaits.
 | `personas.py` | The five `PersonaProfile` dicts and lookup helpers. |
 | `token_metering.py` | Real token counting via `tiktoken` (with a char-based fallback) and a per-model USD pricing table. `estimate_cost_usd(prompt, completion, model)` is what traffic_engine and the agent use to populate `estimated_cost_usd`. |
 | `judge.py` | LLM-as-judge rubric scorer. `judge_run(provider, user_prompt, tool_sequence, final_answer)` sends the completed trajectory to the configured provider and parses a strict JSON rubric (overall + four dimensions + reasoning) back. Scores clamped to `[0, 10]`; parse failures return `JudgeScore(parsed=False)` so the run is never lost. |
+| `benchmarks.py` | Dataset-driven benchmarking loader + grader. Loads `BenchmarkSample` lists from the hand-curated HotpotQA-shaped JSON in `datasets_data/`; provides `exact_match()` and `f1_score()` with the official HotpotQA answer-normalization recipe (strip articles, punctuation, lowercase, collapse whitespace) so numbers are comparable to published results. |
 | `tool_schemas.py` | OpenAI-compatible JSON Schema descriptions of every tool in `TOOL_REGISTRY`; passed to the LLM so the model knows what it can call. |
-| `tools.py` | `TOOL_REGISTRY` of three async tools: `query_database`, `financial_calculator`, `query_llm_inference` (real HF Inference call via `router.huggingface.co/hf-inference`). |
+| `tools.py` | `TOOL_REGISTRY` of four async tools: `query_database`, `financial_calculator`, `query_llm_inference`, and `search_wiki` (Wikipedia-style paragraph lookup scoped per dataset run via a `ContextVar`). |
 | `tracker.py` | `TrajectoryTracker`, `InfiniteLoopError`, `tracked_tool_call` (the instrumented wrapper that emits events + spans). |
 | `tracing.py` | Idempotent OTel bootstrap + FastAPI instrumentation. Reads `OTEL_*` settings. |
 | `traffic_engine.py` | `run_persona` and `run_all_personas`. Dispatches between real-agent mode and random-tool mode based on `USE_REAL_AGENT`; wraps each run in spans, events, and the semaphore. |
@@ -363,6 +364,45 @@ Baseline regression rule (canary):
   tooltip showing per-dimension breakdown + reasoning, judge delta on
   the compare modal.
 
+### Dataset-driven model leaderboard
+- End-to-end benchmarking path: `POST /api/v1/evaluate/dataset` →
+  seeded sample selection → per-model provider build via `ModelSpec` →
+  Agent + judge pipeline per (sample × model) → F1/EM grading →
+  aggregation → ranked leaderboard. One endpoint produces the
+  interview-facing screenshot.
+- Hand-curated 15-sample HotpotQA-style benchmark lives at
+  `backend/datasets_data/hotpot_sample.json` — small enough for CI,
+  real enough for a benchmark. Multi-hop (`bridge`) + comparison
+  samples with their own supporting paragraphs; schema is HotpotQA-
+  compatible so the loader can later be pointed at the real dev set.
+- `search_wiki(title)` tool scoped per-sample via a `ContextVar` —
+  each benchmark sample installs its own paragraphs, the tool looks
+  them up (case-insensitive + forgiving substring fallback), and the
+  context is torn down in a `try/finally` so the next sample starts
+  clean. Missing-context path returns a structured tool error so the
+  model can self-correct instead of crashing the run.
+- `llm_providers.get_provider(preferred, model=...)` gained a per-call
+  model override so the same provider can be reused across models
+  without mutating settings; `ModelSpec` wraps provider+model+display
+  as a frozen dataclass so the leaderboard runner passes one opaque
+  handle across async hops.
+- Config: `LEADERBOARD_MODELS` (`"provider:model[:display]"` strings,
+  three Groq free-tier models by default), `DATASET_MAX_SAMPLES`,
+  `DATASET_CONCURRENCY`.
+- Database: two new tables kept separate from `evaluations` because
+  the shape differs (sample_id, ground_truth, F1/EM columns only make
+  sense for a dataset run). `dataset_runs` (parent) + `dataset_results`
+  (one per sample × model). Leaderboard aggregation ranks by
+  `avg_f1 DESC, total_cost_usd ASC` so ties go to the cheaper model.
+- `avg_judge_score` averages only `judge_parsed=1` rows and returns
+  `NULL` (Python `None`) when no sample for that model had a parsed
+  judge response — the UI reads that discriminant and renders "—"
+  instead of a misleading 0.0.
+- UI: `LeaderboardPanel` component below the results table with a
+  benchmark+N selector, a Run-benchmark button (admin-protected), and
+  a Past-runs dropdown to revisit any previous leaderboard pass
+  without rerunning it.
+
 ### UI / UX
 - React 19 + Vite dashboard with charts.
 - Light/dark theme with persisted preference.
@@ -415,7 +455,7 @@ Baseline regression rule (canary):
   passthrough with Upgrade/Connection headers.
 
 ### CI/CD
-- `backend-test` — pytest suite (168 tests passing) with coverage upload.
+- `backend-test` — pytest suite (215 tests passing) with coverage upload.
 - `frontend-typecheck` — `tsc --noEmit`.
 - `backend-audit` — pip-audit hard-fail.
 - `frontend-audit` — npm audit `--audit-level=high` hard-fail.
@@ -475,12 +515,16 @@ These are honest constraints. If you're asked "what would you add?" use this lis
 2. **Persona behavior is synthetic.** A real system would seed personas from
    anonymized production transcripts. Fix: a corpus-replay persona that samples
    past user turns.
-3. **Hallucination heuristic is shallow** — it's a payload-shape check and a
-   success-rate proxy. The LLM-as-judge pass (`judge.py`) now gives a
-   rubric score on `hallucination_avoidance` as a second signal. Fix
-   next: wire the judge's `hallucination_avoidance < 5` runs into the
-   canary regression rule so a fabrication-prone model change gets
-   flagged automatically.
+3. **Hallucination heuristic is shallow** — the original signal was a
+   payload-shape check + success-rate proxy. Two stronger signals ship
+   alongside it: the LLM-as-judge rubric scores
+   `hallucination_avoidance` per run, and the dataset-driven leaderboard
+   (`/evaluate/dataset`) now grades real answers against ground truth
+   with F1 + exact-match, so fabrication shows up as a measurable F1
+   drop rather than a heuristic flag. Fix next: wire the judge's
+   `hallucination_avoidance < 5` runs AND leaderboard F1 regressions
+   into the canary rule so a fabrication-prone model change trips an
+   alert automatically.
 4. **Single-tenant.** No user accounts; admin key is a single shared secret.
    Fix: OAuth (GitHub) + per-user API keys + row-level filters on the history
    table.
@@ -576,23 +620,26 @@ containers with read-only rootfs, pip-audit + npm audit + CodeQL in CI,
 `.dockerignore` to keep `.env` and test DBs out of images.
 
 ### "If I give you two weeks, what do you add?"
-In order: (1) Postgres migration behind the same DAL, (2) real agent plug-in
-(LangGraph) replacing the random tool selector, (3) semantic hallucination
-check with an NLI model, (4) per-user API keys, (5) replay buffer on the WS,
-(6) cost ceiling that halts calls when `estimated_usd_cost_total` crosses a
-budget.
+In order: (1) point the benchmark loader at the real HotpotQA dev set
+behind the same schema, (2) cost ceiling that halts calls when
+`estimated_usd_cost_total` crosses a monthly budget, (3) Postgres
+migration behind the same DAL, (4) semantic hallucination check with
+an NLI model layered on top of the existing F1 signal, (5) wire the
+judge's `hallucination_avoidance` and leaderboard F1 regressions into
+the canary rule, (6) per-user API keys.
 
 ### "What's in the brief in one sentence if I only had 30 seconds?"
-"It's an evaluation harness that drives five synthetic user personas against
-a real tool-calling LLM agent (Groq native tools by default, HuggingFace
-prompt-based as fallback, swappable by one env var), scores the trajectory
-heuristically AND with a second-pass LLM-as-judge rubric (four dimensions
-+ reasoning), tracks real tokens and USD cost per model with tiktoken +
-a per-model pricing table, streams live events to a dashboard, persists
-history in WAL-mode SQLite with a backward-compatible migration, exports
-OpenTelemetry spans and Prometheus metrics (labeled by provider + model
-+ judge model), and runs a scheduled canary with regression alerts and
-a GitHub PR gate — containerized, scanned, and deployed to Vercel + Render."
+"It's an evaluation harness that drives five synthetic user personas AND
+a dataset-driven multi-hop QA benchmark against a real tool-calling LLM
+agent (Groq native tools by default, HuggingFace prompt-based as
+fallback, swappable by one env var), ranks models on a leaderboard with
+F1 + exact-match + LLM-as-judge rubric scores, tracks real tokens and
+USD cost per model with tiktoken + a per-model pricing table, streams
+live events to a dashboard, persists history in WAL-mode SQLite with
+backward-compatible migrations, exports OpenTelemetry spans and
+Prometheus metrics (labeled by provider + model + judge model), and
+runs a scheduled canary with regression alerts and a GitHub PR gate —
+containerized, scanned, and deployed to Vercel + Render."
 
 ### "Why did you build the provider abstraction yourself instead of using LangChain?"
 Three reasons. First, the contract I need is small —
@@ -643,18 +690,20 @@ agentops-shadoweval/
 │   ├── personas.py           # Five PersonaProfile dicts
 │   ├── token_metering.py     # tiktoken counts + per-model USD pricing
 │   ├── judge.py              # LLM-as-judge rubric scorer
+│   ├── benchmarks.py         # HotpotQA-style loader + F1/EM grading
+│   ├── datasets_data/        # Hand-curated benchmark JSONs
 │   ├── tool_schemas.py       # OpenAI-compatible tool JSON schemas
-│   ├── tools.py              # TOOL_REGISTRY (DB, calc, HF LLM)
+│   ├── tools.py              # TOOL_REGISTRY (DB, calc, HF LLM, wiki)
 │   ├── tracker.py            # TrajectoryTracker + tracked_tool_call
 │   ├── tracing.py            # OpenTelemetry bootstrap
-│   ├── traffic_engine.py     # run_persona + run_all_personas + agent dispatch
+│   ├── traffic_engine.py     # run_persona + run_dataset_benchmark + dispatch
 │   ├── validator.py          # EvaluationReport scoring
 │   ├── requirements.txt      # pinned deps (fastapi 0.165 etc.)
 │   ├── requirements-dev.txt  # dev/test deps
 │   ├── Dockerfile            # Multi-stage, non-root, slim-python
 │   ├── .dockerignore
 │   ├── .env.example
-│   └── tests/                # 168 tests across every module incl. judge, token_metering + db cost/judge migrations
+│   └── tests/                # 215 tests across every module incl. judge, benchmarks, dataset-runner, leaderboard
 ├── frontend/
 │   ├── src/                  # React components, hooks, utils, types
 │   ├── Dockerfile            # nginx-unprivileged
