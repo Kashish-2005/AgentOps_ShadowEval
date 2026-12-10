@@ -25,18 +25,35 @@ from prometheus_client import (
     generate_latest, CONTENT_TYPE_LATEST
 )
 
+from benchmarks import BenchmarkNotFoundError, list_benchmarks
 from config import settings
 from personas import PERSONAS, get_persona, list_personas
-from traffic_engine import run_persona, run_all_personas, RunResult
+from traffic_engine import (
+    DatasetSampleResult,
+    parse_model_specs,
+    run_dataset_benchmark,
+    run_persona,
+    run_all_personas,
+    RunResult,
+)
 from logging_config import setup_logging, get_logger, RequestIDMiddleware
 from events import broadcaster
 from canary import canary_runner, compute_baseline, Baseline, CanaryStatus, CanaryResult
 from tracing import setup_tracing, shutdown_tracing
 from database import (
+    DatasetRunRecord,
+    DatasetSampleRecord,
+    LeaderboardRow,
     init_db,
     insert_evaluation,
+    insert_dataset_result,
+    insert_dataset_run,
+    finalize_dataset_run,
     get_all_evaluations,
+    get_dataset_run,
     get_evaluations_by_persona,
+    get_leaderboard,
+    list_dataset_runs,
     delete_evaluation,
     get_stats,
     get_db,
@@ -256,6 +273,34 @@ class CustomEvalRequest(BaseModel):
     persona_name: str = "power_user"
 
 
+class DatasetEvalRequest(BaseModel):
+    """Payload for a dataset-driven leaderboard run.
+
+    ``models`` uses the ``provider:model[:display]`` string format so a
+    reviewer can drop in an OpenAI or Anthropic model without rebuilding;
+    the backend parses each string into a :class:`llm_providers.ModelSpec`.
+    """
+
+    benchmark: str = Field(default="hotpot", max_length=64)
+    n: int = Field(default=5, ge=1)
+    seed: int = Field(default=42, ge=0)
+    models: list[str] = Field(default_factory=list, max_length=10)
+
+
+class DatasetRunSummary(BaseModel):
+    """Response shape for /evaluate/dataset — identifies the run and gives
+    the leaderboard inline so callers don't need a second round trip."""
+
+    dataset_run_id: str
+    benchmark: str
+    n_samples: int
+    seed: int
+    models: list[dict[str, str]]
+    started_at: str
+    completed_at: str
+    leaderboard: list[LeaderboardRow]
+
+
 # ── Helper ───────────────────────────────────────────────────────────────────
 
 def _run_result_to_record(result: RunResult) -> EvaluationRecord:
@@ -289,6 +334,39 @@ def _run_result_to_record(result: RunResult) -> EvaluationRecord:
         judge_model=result.judge_model,
         judge_cost_usd=result.judge_cost_usd,
         judge_parsed=result.judge_parsed,
+    )
+
+
+def _sample_result_to_record(
+    result: DatasetSampleResult, run_id: str
+) -> DatasetSampleRecord:
+    """Convert a traffic-engine DatasetSampleResult into a persistable row."""
+    return DatasetSampleRecord(
+        dataset_run_id=run_id,
+        sample_id=result.sample_id,
+        question=result.question,
+        ground_truth_answer=result.ground_truth_answer,
+        predicted_answer=result.predicted_answer,
+        answer_f1=result.answer_f1,
+        answer_exact_match=result.answer_exact_match,
+        latency_ms=result.latency_ms,
+        tool_sequence=result.tool_sequence,
+        agent_terminated_reason=result.agent_terminated_reason,
+        agent_iterations=result.agent_iterations,
+        agent_total_tokens=result.agent_total_tokens,
+        estimated_cost_usd=result.estimated_cost_usd,
+        tokens_estimated=result.tokens_estimated,
+        judge_overall_score=result.judge_overall_score,
+        judge_dimensions=result.judge_dimensions,
+        judge_reasoning=result.judge_reasoning,
+        judge_model=result.judge_model,
+        judge_cost_usd=result.judge_cost_usd,
+        judge_parsed=result.judge_parsed,
+        judge_error=result.judge_error,
+        model_display=result.model_display,
+        model=result.model,
+        provider=result.provider,
+        timestamp=result.timestamp,
     )
 
 
@@ -572,6 +650,195 @@ async def get_dashboard_stats() -> dict:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Could not retrieve stats from database.",
         )
+
+
+@app.post("/api/v1/evaluate/dataset", response_model=DatasetRunSummary)
+@limiter.limit("1/minute")
+async def evaluate_dataset(
+    request: Request,
+    body: DatasetEvalRequest,
+    _: None = Depends(verify_admin_key),
+) -> DatasetRunSummary:
+    """Run a benchmark against multiple models and produce a leaderboard.
+
+    Admin-protected and rate-limited because one call can trigger
+    N * K provider requests. The default roster + sample count stays
+    comfortably inside Groq's free tier.
+    """
+    if body.n > settings.DATASET_MAX_SAMPLES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f"n ({body.n}) exceeds DATASET_MAX_SAMPLES "
+                f"({settings.DATASET_MAX_SAMPLES})."
+            ),
+        )
+
+    raw_models = body.models or settings.LEADERBOARD_MODELS
+    model_specs = parse_model_specs(raw_models)
+    if not model_specs:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "No valid model specs. Expected entries of the form "
+                "'provider:model' or 'provider:model:display_name'."
+            ),
+        )
+
+    started_at = datetime.now(timezone.utc)
+    active_evaluations.inc()
+    try:
+        try:
+            run_id, sample_results = await run_dataset_benchmark(
+                benchmark_name=body.benchmark,
+                n=body.n,
+                model_specs=model_specs,
+                seed=body.seed,
+            )
+        except BenchmarkNotFoundError as e:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"{e} Available: {list_benchmarks()}",
+            )
+        except ValueError as e:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(e),
+            )
+
+        models_meta = [
+            {
+                "provider": s.provider,
+                "model": s.model,
+                "display_name": s.resolved_display(),
+            }
+            for s in model_specs
+        ]
+
+        parent = DatasetRunRecord(
+            id=run_id,
+            benchmark=body.benchmark,
+            n_samples=body.n,
+            seed=body.seed,
+            started_at=started_at,
+            models=models_meta,
+        )
+        try:
+            await insert_dataset_run(parent)
+        except Exception as db_err:
+            logger.error(f"Failed to persist dataset_run parent: {db_err}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not persist dataset run.",
+            )
+
+        # Persist every sample outcome — kept non-fatal because a single
+        # bad row shouldn't lose the whole benchmark pass.
+        for r in sample_results:
+            try:
+                await insert_dataset_result(
+                    _sample_result_to_record(r, run_id)
+                )
+            except Exception as db_err:
+                logger.error(
+                    f"Failed to persist sample {r.sample_id}/"
+                    f"{r.model_display}: {db_err}"
+                )
+
+        completed_at = datetime.now(timezone.utc)
+        try:
+            await finalize_dataset_run(run_id, completed_at)
+        except Exception as db_err:
+            logger.warning(f"Could not finalize dataset run: {db_err}")
+
+        try:
+            leaderboard = await get_leaderboard(run_id)
+        except Exception as db_err:
+            logger.error(f"Leaderboard aggregation failed: {db_err}")
+            leaderboard = []
+
+        return DatasetRunSummary(
+            dataset_run_id=run_id,
+            benchmark=body.benchmark,
+            n_samples=body.n,
+            seed=body.seed,
+            models=models_meta,
+            started_at=started_at.isoformat(),
+            completed_at=completed_at.isoformat(),
+            leaderboard=leaderboard,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Unexpected error during dataset evaluation")
+        api_error_total.labels(
+            error_type=type(e).__name__,
+            endpoint="/api/v1/evaluate/dataset",
+        ).inc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal server error during dataset evaluation.",
+        )
+    finally:
+        active_evaluations.dec()
+
+
+@app.get("/api/v1/dataset-runs")
+async def list_all_dataset_runs(limit: int = 50) -> list[DatasetRunRecord]:
+    """List the most recent dataset runs."""
+    limit = max(1, min(limit, 200))
+    try:
+        return await list_dataset_runs(limit)
+    except Exception as e:
+        logger.error(f"Failed to list dataset runs: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not retrieve dataset runs.",
+        )
+
+
+@app.get("/api/v1/leaderboard/{run_id}")
+async def leaderboard_for_run(run_id: str) -> dict:
+    """Return the leaderboard + metadata for a single dataset run."""
+    try:
+        parent = await get_dataset_run(run_id)
+    except Exception as e:
+        logger.error(f"Failed to fetch dataset run {run_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not retrieve dataset run.",
+        )
+    if parent is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Dataset run {run_id!r} not found.",
+        )
+    try:
+        leaderboard = await get_leaderboard(run_id)
+    except Exception as e:
+        logger.error(f"Leaderboard query failed: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not build leaderboard.",
+        )
+    return {
+        "dataset_run_id": parent.id,
+        "benchmark": parent.benchmark,
+        "n_samples": parent.n_samples,
+        "seed": parent.seed,
+        "models": parent.models,
+        "started_at": parent.started_at.isoformat(),
+        "completed_at": (
+            parent.completed_at.isoformat() if parent.completed_at else None
+        ),
+        "leaderboard": [row.model_dump() for row in leaderboard],
+    }
+
+
+@app.get("/api/v1/benchmarks")
+async def list_available_benchmarks() -> list[str]:
+    """Return the benchmarks the dataset evaluator can load."""
+    return list_benchmarks()
 
 
 @app.delete("/api/v1/history/{record_id}")

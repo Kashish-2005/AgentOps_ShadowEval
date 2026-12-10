@@ -12,17 +12,28 @@ import logging
 import random
 import time
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from agent import Agent, AgentResult, build_persona_system_prompt
+from benchmarks import (
+    BenchmarkSample,
+    exact_match,
+    f1_score,
+    load_benchmark,
+)
 from config import settings
 from judge import JudgeScore, judge_run
-from llm_providers import ProviderError, get_provider
+from llm_providers import ModelSpec, ProviderError, build_provider, get_provider
 from personas import PersonaProfile
 from token_metering import count_tokens, estimate_cost_usd
-from tools import TOOL_REGISTRY
+from tools import (
+    TOOL_REGISTRY,
+    reset_wiki_context,
+    set_wiki_context,
+)
 from tracker import TrajectoryTracker, tracked_tool_call, InfiniteLoopError
 from validator import evaluate, EvaluationReport
 from events import (
@@ -503,3 +514,274 @@ async def run_all_personas(
         ]
         results = await asyncio.gather(*tasks)
         return list(results)
+
+
+# ── Dataset-driven benchmark runner ────────────────────────────────────────
+
+
+BENCHMARK_SYSTEM_PROMPT = (
+    "You are a research assistant answering a multi-hop factual question. "
+    "Use the search_wiki tool to look up each entity mentioned in the "
+    "question. You may call search_wiki multiple times for different "
+    "entities. Once you have enough facts, give a concise answer in one "
+    "short sentence. Do not ask for clarification; answer directly from "
+    "the retrieved paragraphs. If a question's premise is false, say so."
+)
+
+
+class DatasetSampleResult(BaseModel):
+    """Outcome of one (sample x model) run inside a benchmark pass."""
+
+    sample_id: str
+    question: str
+    ground_truth_answer: str
+    predicted_answer: str | None = None
+    answer_f1: float = 0.0
+    answer_exact_match: bool = False
+    latency_ms: float = 0.0
+    tool_sequence: list[str] = Field(default_factory=list)
+    agent_terminated_reason: str = ""
+    agent_iterations: int = 0
+    agent_total_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    tokens_estimated: bool = False
+    judge_overall_score: float = 0.0
+    judge_dimensions: dict[str, float] = Field(default_factory=dict)
+    judge_reasoning: str = ""
+    judge_model: str = ""
+    judge_cost_usd: float = 0.0
+    judge_parsed: bool = False
+    judge_error: str | None = None
+    model_display: str = ""
+    model: str = ""
+    provider: str = ""
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+async def run_benchmark_sample(
+    sample: BenchmarkSample,
+    model_spec: ModelSpec,
+    *,
+    max_iterations: int | None = None,
+) -> DatasetSampleResult:
+    """Run one benchmark sample against one model and score it.
+
+    Builds the provider on demand (so the caller can swap models per
+    sample), installs the sample's supporting paragraphs into the tool
+    context, and reuses the existing Agent + judge pipeline. Grades the
+    model's final answer with F1 / exact-match against the ground truth.
+    """
+    tracer = get_tracer()
+    start = time.perf_counter()
+    paragraph_lookup = {p.title: p.text for p in sample.context}
+    wiki_token = set_wiki_context(paragraph_lookup)
+
+    tool_sequence: list[str] = []
+    final_content: str | None = None
+    terminated_reason = ""
+    iterations = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_tokens = 0
+    cost_usd = 0.0
+    tokens_estimated = False
+
+    tracker = TrajectoryTracker(
+        loop_threshold=settings.LOOP_THRESHOLD,
+        run_id=f"bench-{sample.id}-{model_spec.resolved_display()}",
+    )
+
+    with tracer.start_as_current_span(
+        f"benchmark.sample.{sample.id}",
+        attributes={
+            "shadoweval.sample_id": sample.id,
+            "shadoweval.benchmark_type": sample.type,
+            "shadoweval.model_display": model_spec.resolved_display(),
+            "shadoweval.model": model_spec.model,
+            "shadoweval.provider": model_spec.provider,
+        },
+    ) as span:
+        try:
+            try:
+                provider = build_provider(model_spec)
+            except ProviderError as e:
+                # Can't build the provider at all — return a skipped row so
+                # the leaderboard shows the model but with zeros, rather
+                # than blowing up the whole benchmark pass. The outer
+                # ``finally`` handles the wiki_token cleanup.
+                return DatasetSampleResult(
+                    sample_id=sample.id,
+                    question=sample.question,
+                    ground_truth_answer=sample.answer,
+                    predicted_answer=None,
+                    agent_terminated_reason="provider_error",
+                    judge_error=str(e),
+                    model_display=model_spec.resolved_display(),
+                    model=model_spec.model,
+                    provider=model_spec.provider,
+                )
+
+            agent = Agent(
+                provider=provider,
+                tools_registry=TOOL_REGISTRY,
+                tracker=tracker,
+                max_iterations=max_iterations or settings.AGENT_MAX_ITERATIONS,
+                timeout_seconds=settings.AGENT_HTTP_TIMEOUT_SECONDS,
+            )
+
+            agent_result = await agent.run(
+                system_prompt=BENCHMARK_SYSTEM_PROMPT,
+                user_prompt=sample.question,
+            )
+
+            tool_sequence = list(agent_result.tool_sequence)
+            final_content = agent_result.content
+            terminated_reason = agent_result.terminated_reason
+            iterations = agent_result.iterations
+            prompt_tokens = agent_result.prompt_tokens
+            completion_tokens = agent_result.completion_tokens
+            total_tokens = agent_result.total_tokens
+            cost_usd = agent_result.estimated_cost_usd
+            tokens_estimated = agent_result.tokens_estimated
+
+            # Judge: only invoke if we have a final answer to grade and the
+            # feature is on. A provider_error above means the agent never
+            # produced an answer — grading would be nonsense.
+            judge_score: JudgeScore | None = None
+            if (
+                settings.USE_JUDGE
+                and agent_result.terminated_reason != "provider_error"
+            ):
+                judge_score = await _run_judge(
+                    user_prompt=sample.question,
+                    tool_sequence=tool_sequence,
+                    final_answer=final_content,
+                )
+
+        finally:
+            reset_wiki_context(wiki_token)
+
+        # Grade the final answer. A None answer scores zero — the model
+        # ran out of iterations or errored without producing text.
+        predicted = final_content or ""
+        f1 = f1_score(predicted, sample.answer)
+        em = exact_match(predicted, sample.answer)
+        latency_ms = (time.perf_counter() - start) * 1000
+
+        span.set_attribute("shadoweval.answer_f1", f1)
+        span.set_attribute("shadoweval.answer_exact_match", em)
+        span.set_attribute("shadoweval.sample_latency_ms", latency_ms)
+        if judge_score is not None:
+            span.set_attribute(
+                "shadoweval.judge_overall_score", judge_score.overall_score
+            )
+            span.set_attribute("shadoweval.judge_parsed", judge_score.parsed)
+
+        return DatasetSampleResult(
+            sample_id=sample.id,
+            question=sample.question,
+            ground_truth_answer=sample.answer,
+            predicted_answer=predicted or None,
+            answer_f1=round(f1, 4),
+            answer_exact_match=em,
+            latency_ms=latency_ms,
+            tool_sequence=tool_sequence,
+            agent_terminated_reason=terminated_reason,
+            agent_iterations=iterations,
+            agent_total_tokens=total_tokens,
+            estimated_cost_usd=round(cost_usd, 6),
+            tokens_estimated=tokens_estimated,
+            judge_overall_score=(
+                judge_score.overall_score if judge_score else 0.0
+            ),
+            judge_dimensions=(
+                judge_score.dimensions if judge_score else {}
+            ),
+            judge_reasoning=(
+                judge_score.reasoning if judge_score else ""
+            ),
+            judge_model=judge_score.model if judge_score else "",
+            judge_cost_usd=(
+                judge_score.estimated_cost_usd if judge_score else 0.0
+            ),
+            judge_parsed=judge_score.parsed if judge_score else False,
+            judge_error=judge_score.error if judge_score else None,
+            model_display=model_spec.resolved_display(),
+            model=model_spec.model,
+            provider=model_spec.provider,
+        )
+
+
+def parse_model_specs(raw: list[str]) -> list[ModelSpec]:
+    """Parse ``provider:model[:display_name]`` strings into ModelSpec objects.
+
+    Entries without a display_name fall back to the model id. Blank lines
+    and whitespace-only entries are skipped silently so a config loaded
+    from .env is forgiving of trailing commas.
+    """
+    out: list[ModelSpec] = []
+    for entry in raw:
+        if not entry or not entry.strip():
+            continue
+        parts = [p.strip() for p in entry.split(":")]
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            logger.warning("Skipping malformed model spec %r", entry)
+            continue
+        provider, model = parts[0], parts[1]
+        display = parts[2] if len(parts) > 2 and parts[2] else model
+        out.append(ModelSpec(provider=provider, model=model, display_name=display))
+    return out
+
+
+async def run_dataset_benchmark(
+    benchmark_name: str,
+    n: int,
+    model_specs: list[ModelSpec],
+    *,
+    seed: int = 42,
+    concurrency: int | None = None,
+) -> tuple[str, list[DatasetSampleResult]]:
+    """Run ``n`` benchmark samples against every model in ``model_specs``.
+
+    Returns a ``(dataset_run_id, results)`` tuple. The caller persists the
+    parent dataset_runs row (so the API layer owns the id lifecycle) and
+    the per-sample rows this returns. Per-model sample parallelism is
+    bounded by ``concurrency`` so free-tier rate limits don't bite.
+    """
+    if not model_specs:
+        raise ValueError("At least one ModelSpec must be provided")
+
+    all_samples = load_benchmark(benchmark_name)
+    if n <= 0:
+        raise ValueError("n must be a positive integer")
+    n = min(n, len(all_samples))
+
+    rng = random.Random(seed)
+    chosen = rng.sample(all_samples, n)
+    sem = asyncio.Semaphore(concurrency or settings.DATASET_CONCURRENCY)
+
+    async def _one(sample: BenchmarkSample, spec: ModelSpec) -> DatasetSampleResult:
+        async with sem:
+            return await run_benchmark_sample(sample, spec)
+
+    tracer = get_tracer()
+    with tracer.start_as_current_span(
+        "benchmark.run",
+        attributes={
+            "shadoweval.benchmark": benchmark_name,
+            "shadoweval.n_samples": n,
+            "shadoweval.seed": seed,
+            "shadoweval.n_models": len(model_specs),
+        },
+    ):
+        tasks: list[asyncio.Task[DatasetSampleResult]] = [
+            asyncio.create_task(_one(sample, spec))
+            for spec in model_specs
+            for sample in chosen
+        ]
+        results: list[DatasetSampleResult] = []
+        for coro in asyncio.as_completed(tasks):
+            results.append(await coro)
+
+    run_id = f"ds_{uuid.uuid4().hex[:12]}"
+    return run_id, results

@@ -84,6 +84,80 @@ async def get_db() -> AsyncGenerator[aiosqlite.Connection, None]:
         await conn.close()
 
 
+# ── Dataset-run types ────────────────────────────────────────────────────
+
+
+class DatasetRunRecord(BaseModel):
+    """One benchmark run: N samples * K models, grouped under a single id."""
+
+    id: str
+    benchmark: str
+    n_samples: int
+    seed: int
+    started_at: datetime
+    completed_at: datetime | None = None
+    models: list[dict[str, str]] = Field(default_factory=list)
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class DatasetSampleRecord(BaseModel):
+    """One (sample x model) outcome inside a DatasetRunRecord."""
+
+    id: int | None = None
+    dataset_run_id: str
+    sample_id: str
+    question: str
+    ground_truth_answer: str
+    predicted_answer: str | None = None
+    answer_f1: float = 0.0
+    answer_exact_match: bool = False
+    latency_ms: float = 0.0
+    tool_sequence: list[str] = Field(default_factory=list)
+    agent_terminated_reason: str = ""
+    agent_iterations: int = 0
+    agent_total_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    tokens_estimated: bool = False
+    judge_overall_score: float = 0.0
+    judge_dimensions: dict[str, float] = Field(default_factory=dict)
+    judge_reasoning: str = ""
+    judge_model: str = ""
+    judge_cost_usd: float = 0.0
+    judge_parsed: bool = False
+    judge_error: str | None = None
+    model_display: str = ""
+    model: str = ""
+    provider: str = ""
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class LeaderboardRow(BaseModel):
+    """One row of the ranked leaderboard for a dataset run.
+
+    ``avg_judge_score`` is the mean of only the judge-parsed samples — a
+    model whose judge failed on half its runs won't be penalized with
+    zeros, and the UI reads ``judge_scored`` alongside to show how many
+    samples the mean came from.
+    """
+
+    model_display: str
+    model: str
+    provider: str
+    samples: int
+    avg_f1: float
+    exact_matches: int
+    exact_match_rate: float
+    avg_latency_ms: float
+    total_cost_usd: float
+    total_tokens: int
+    avg_judge_score: float | None
+    judge_scored: int
+    judge_total_cost_usd: float
+
+
 async def init_db() -> None:
     """
     Initializes the database schema if the table does not exist.
@@ -176,6 +250,65 @@ async def init_db() -> None:
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_evaluations_agent_model "
                 "ON evaluations (agent_model)"
+            )
+
+            # ── Dataset-driven benchmark tables ─────────────────────────
+            # Kept separate from `evaluations` because the shape differs:
+            # benchmark rows carry a sample_id, a ground-truth answer, and
+            # EM / F1 columns that only make sense for a dataset run.
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dataset_runs (
+                    id            TEXT    PRIMARY KEY,
+                    benchmark     TEXT    NOT NULL,
+                    n_samples     INTEGER NOT NULL,
+                    seed          INTEGER NOT NULL,
+                    started_at    TEXT    NOT NULL,
+                    completed_at  TEXT,
+                    models        TEXT    NOT NULL DEFAULT '[]'
+                )
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dataset_results (
+                    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dataset_run_id          TEXT    NOT NULL,
+                    sample_id               TEXT    NOT NULL,
+                    question                TEXT    NOT NULL,
+                    ground_truth_answer     TEXT    NOT NULL,
+                    predicted_answer        TEXT,
+                    answer_f1               REAL    NOT NULL DEFAULT 0.0,
+                    answer_exact_match      INTEGER NOT NULL DEFAULT 0,
+                    latency_ms              REAL    NOT NULL DEFAULT 0.0,
+                    tool_sequence           TEXT    NOT NULL DEFAULT '[]',
+                    agent_terminated_reason TEXT    NOT NULL DEFAULT '',
+                    agent_iterations        INTEGER NOT NULL DEFAULT 0,
+                    agent_total_tokens      INTEGER NOT NULL DEFAULT 0,
+                    estimated_cost_usd      REAL    NOT NULL DEFAULT 0.0,
+                    tokens_estimated        INTEGER NOT NULL DEFAULT 0,
+                    judge_overall_score     REAL    NOT NULL DEFAULT 0.0,
+                    judge_dimensions        TEXT    NOT NULL DEFAULT '{}',
+                    judge_reasoning         TEXT    NOT NULL DEFAULT '',
+                    judge_model             TEXT    NOT NULL DEFAULT '',
+                    judge_cost_usd          REAL    NOT NULL DEFAULT 0.0,
+                    judge_parsed            INTEGER NOT NULL DEFAULT 0,
+                    judge_error             TEXT,
+                    model_display           TEXT    NOT NULL DEFAULT '',
+                    model                   TEXT    NOT NULL DEFAULT '',
+                    provider                TEXT    NOT NULL DEFAULT '',
+                    timestamp               TEXT    NOT NULL,
+                    FOREIGN KEY (dataset_run_id) REFERENCES dataset_runs(id)
+                )
+                """
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_dataset_results_run "
+                "ON dataset_results (dataset_run_id)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_dataset_results_model "
+                "ON dataset_results (model_display)"
             )
             await db.commit()
         logger.info(f"Database initialized successfully at: {DB_PATH}")
@@ -356,6 +489,231 @@ async def delete_evaluation(record_id: int) -> bool:
             return cursor.rowcount > 0
     except aiosqlite.Error as e:
         raise DatabaseError(f"Failed to delete record {record_id}: {e}")
+
+
+# ── Dataset-run CRUD ─────────────────────────────────────────────────────
+
+
+async def insert_dataset_run(record: DatasetRunRecord) -> str:
+    """Create the parent row for a benchmark run and return its id.
+
+    ``models`` is serialized as JSON because the leaderboard roster varies
+    per run and binding it as a column list would freeze the schema to
+    whatever provider lineup existed when the table was created.
+    """
+    query = """
+    INSERT INTO dataset_runs (id, benchmark, n_samples, seed, started_at, completed_at, models)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    """
+    try:
+        async with get_db() as db:
+            await db.execute(
+                query,
+                (
+                    record.id,
+                    record.benchmark,
+                    record.n_samples,
+                    record.seed,
+                    record.started_at.isoformat(),
+                    record.completed_at.isoformat() if record.completed_at else None,
+                    json.dumps(record.models),
+                ),
+            )
+            await db.commit()
+        return record.id
+    except aiosqlite.Error as e:
+        raise DatabaseError(f"Failed to insert dataset run: {e}")
+
+
+async def finalize_dataset_run(run_id: str, completed_at: datetime) -> None:
+    """Stamp a dataset_runs row with its completion time."""
+    try:
+        async with get_db() as db:
+            await db.execute(
+                "UPDATE dataset_runs SET completed_at = ? WHERE id = ?",
+                (completed_at.isoformat(), run_id),
+            )
+            await db.commit()
+    except aiosqlite.Error as e:
+        raise DatabaseError(f"Failed to finalize dataset run: {e}")
+
+
+async def insert_dataset_result(record: DatasetSampleRecord) -> int:
+    """Persist one (sample x model) outcome under a dataset run."""
+    query = """
+    INSERT INTO dataset_results (
+        dataset_run_id, sample_id, question, ground_truth_answer,
+        predicted_answer, answer_f1, answer_exact_match,
+        latency_ms, tool_sequence,
+        agent_terminated_reason, agent_iterations, agent_total_tokens,
+        estimated_cost_usd, tokens_estimated,
+        judge_overall_score, judge_dimensions, judge_reasoning,
+        judge_model, judge_cost_usd, judge_parsed, judge_error,
+        model_display, model, provider, timestamp
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """
+    try:
+        async with get_db() as db:
+            cursor = await db.execute(
+                query,
+                (
+                    record.dataset_run_id,
+                    record.sample_id,
+                    record.question,
+                    record.ground_truth_answer,
+                    record.predicted_answer,
+                    record.answer_f1,
+                    1 if record.answer_exact_match else 0,
+                    record.latency_ms,
+                    json.dumps(record.tool_sequence),
+                    record.agent_terminated_reason,
+                    record.agent_iterations,
+                    record.agent_total_tokens,
+                    record.estimated_cost_usd,
+                    1 if record.tokens_estimated else 0,
+                    record.judge_overall_score,
+                    json.dumps(record.judge_dimensions),
+                    record.judge_reasoning,
+                    record.judge_model,
+                    record.judge_cost_usd,
+                    1 if record.judge_parsed else 0,
+                    record.judge_error,
+                    record.model_display,
+                    record.model,
+                    record.provider,
+                    record.timestamp.isoformat(),
+                ),
+            )
+            await db.commit()
+            return cursor.lastrowid or 0
+    except aiosqlite.Error as e:
+        raise DatabaseError(f"Failed to insert dataset result: {e}")
+
+
+async def list_dataset_runs(limit: int = 50) -> list[DatasetRunRecord]:
+    """List the most recent dataset runs, newest first."""
+    try:
+        async with get_db() as db:
+            async with db.execute(
+                "SELECT * FROM dataset_runs ORDER BY started_at DESC LIMIT ?",
+                (limit,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+                out: list[DatasetRunRecord] = []
+                for row in rows:
+                    out.append(
+                        DatasetRunRecord(
+                            id=row["id"],
+                            benchmark=row["benchmark"],
+                            n_samples=row["n_samples"],
+                            seed=row["seed"],
+                            started_at=datetime.fromisoformat(row["started_at"]),
+                            completed_at=(
+                                datetime.fromisoformat(row["completed_at"])
+                                if row["completed_at"]
+                                else None
+                            ),
+                            models=json.loads(row["models"]),
+                        )
+                    )
+                return out
+    except aiosqlite.Error as e:
+        raise DatabaseError(f"Failed to list dataset runs: {e}")
+
+
+async def get_dataset_run(run_id: str) -> DatasetRunRecord | None:
+    try:
+        async with get_db() as db:
+            async with db.execute(
+                "SELECT * FROM dataset_runs WHERE id = ?", (run_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+                if row is None:
+                    return None
+                return DatasetRunRecord(
+                    id=row["id"],
+                    benchmark=row["benchmark"],
+                    n_samples=row["n_samples"],
+                    seed=row["seed"],
+                    started_at=datetime.fromisoformat(row["started_at"]),
+                    completed_at=(
+                        datetime.fromisoformat(row["completed_at"])
+                        if row["completed_at"]
+                        else None
+                    ),
+                    models=json.loads(row["models"]),
+                )
+    except aiosqlite.Error as e:
+        raise DatabaseError(f"Failed to fetch dataset run: {e}")
+
+
+async def get_leaderboard(run_id: str) -> list[LeaderboardRow]:
+    """Aggregate per-model metrics for a dataset run, ranked for display.
+
+    Ordering: highest F1 wins, cost breaks ties (cheaper better) — matches
+    how a human would read the table. ``avg_judge_score`` reads NULL back
+    as Python None when no sample for that model had a parsed judge score,
+    so the UI can show an em-dash rather than a misleading 0.0.
+    """
+    query = """
+    SELECT
+        model_display,
+        model,
+        provider,
+        COUNT(*) AS samples,
+        AVG(answer_f1) AS avg_f1,
+        SUM(answer_exact_match) AS exact_matches,
+        AVG(latency_ms) AS avg_latency_ms,
+        SUM(estimated_cost_usd) AS total_cost_usd,
+        SUM(agent_total_tokens) AS total_tokens,
+        AVG(CASE WHEN judge_parsed = 1 THEN judge_overall_score END) AS avg_judge_score,
+        SUM(judge_parsed) AS judge_scored,
+        SUM(judge_cost_usd) AS judge_total_cost_usd
+    FROM dataset_results
+    WHERE dataset_run_id = ?
+    GROUP BY model_display, model, provider
+    ORDER BY avg_f1 DESC, total_cost_usd ASC
+    """
+    try:
+        async with get_db() as db:
+            async with db.execute(query, (run_id,)) as cursor:
+                rows = await cursor.fetchall()
+                out: list[LeaderboardRow] = []
+                for row in rows:
+                    samples = int(row["samples"] or 0)
+                    exact = int(row["exact_matches"] or 0)
+                    out.append(
+                        LeaderboardRow(
+                            model_display=row["model_display"],
+                            model=row["model"],
+                            provider=row["provider"],
+                            samples=samples,
+                            avg_f1=round(float(row["avg_f1"] or 0.0), 4),
+                            exact_matches=exact,
+                            exact_match_rate=(
+                                round(exact / samples, 4) if samples else 0.0
+                            ),
+                            avg_latency_ms=round(
+                                float(row["avg_latency_ms"] or 0.0), 2
+                            ),
+                            total_cost_usd=round(
+                                float(row["total_cost_usd"] or 0.0), 6
+                            ),
+                            total_tokens=int(row["total_tokens"] or 0),
+                            avg_judge_score=(
+                                round(float(row["avg_judge_score"]), 2)
+                                if row["avg_judge_score"] is not None
+                                else None
+                            ),
+                            judge_scored=int(row["judge_scored"] or 0),
+                            judge_total_cost_usd=round(
+                                float(row["judge_total_cost_usd"] or 0.0), 6
+                            ),
+                        )
+                    )
+                return out
+    except aiosqlite.Error as e:
+        raise DatabaseError(f"Failed to build leaderboard: {e}")
 
 
 async def get_stats() -> dict[str, Any]:
