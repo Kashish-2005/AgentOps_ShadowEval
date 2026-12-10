@@ -104,6 +104,34 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_wiki",
+            "description": (
+                "Retrieve a Wikipedia-style paragraph by title. Use for "
+                "factual lookups and multi-hop questions where you need "
+                "specific background on an entity (a person, place, event, "
+                "or work). Call once per entity; chain multiple calls to "
+                "cover multi-hop questions. The response includes the "
+                "paragraph text and the title that was matched."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": (
+                            "The Wikipedia-style article title to retrieve, "
+                            "e.g. 'Eiffel Tower' or 'George Orwell'. Matching "
+                            "is case-insensitive."
+                        ),
+                    },
+                },
+                "required": ["title"],
+            },
+        },
+    },
 ]
 
 

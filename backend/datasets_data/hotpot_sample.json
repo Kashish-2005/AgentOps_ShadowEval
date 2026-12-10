@@ -1,0 +1,170 @@
+{
+  "_description": "Curated multi-hop QA benchmark in HotpotQA format. Each sample has a question that requires reading 2+ paragraphs to answer, a short-form ground-truth answer, a type (comparison | bridge), and a list of supporting paragraphs. The paragraphs are the only facts the agent should rely on; the 'search_wiki' tool returns them keyed by title. Hand-authored facts verified against public knowledge as of 2024; the schema is deliberately HotpotQA-compatible so a loader can be pointed at the real dev set later.",
+  "name": "hotpot_curated_v1",
+  "samples": [
+    {
+      "id": "hp01",
+      "type": "comparison",
+      "question": "Which is older, the Eiffel Tower or the Statue of Liberty?",
+      "answer": "the Statue of Liberty",
+      "supporting_titles": ["Eiffel Tower", "Statue of Liberty"],
+      "context": [
+        {"title": "Eiffel Tower", "text": "The Eiffel Tower is a wrought-iron lattice tower on the Champ de Mars in Paris, France. It was designed by Gustave Eiffel's engineering firm and completed in 1889 as the entrance arch for the 1889 World's Fair. It stands 330 meters tall."},
+        {"title": "Statue of Liberty", "text": "The Statue of Liberty is a colossal neoclassical sculpture on Liberty Island in New York Harbor. It was a gift from the people of France to the United States and was dedicated on October 28, 1886. The copper statue was designed by Frédéric Auguste Bartholdi."}
+      ]
+    },
+    {
+      "id": "hp02",
+      "type": "bridge",
+      "question": "In what year did the company that produced the iPhone release its first personal computer?",
+      "answer": "1976",
+      "supporting_titles": ["iPhone", "Apple I"],
+      "context": [
+        {"title": "iPhone", "text": "The iPhone is a line of smartphones produced by Apple Inc. that use iOS. The first-generation iPhone was announced by Steve Jobs on January 9, 2007."},
+        {"title": "Apple I", "text": "The Apple Computer 1, also known as the Apple-1, is a desktop computer released by the Apple Computer Company in 1976. Designed and hand-built by Steve Wozniak, it was the company's first product."}
+      ]
+    },
+    {
+      "id": "hp03",
+      "type": "comparison",
+      "question": "Which is taller, Mount Kilimanjaro or Mount McKinley (Denali)?",
+      "answer": "Denali",
+      "supporting_titles": ["Mount Kilimanjaro", "Denali"],
+      "context": [
+        {"title": "Mount Kilimanjaro", "text": "Mount Kilimanjaro is a dormant volcano in Tanzania. It has three volcanic cones: Kibo, Mawenzi, and Shira. Its highest point, Uhuru Peak on Kibo, reaches 5,895 meters above sea level."},
+        {"title": "Denali", "text": "Denali, also known as Mount McKinley, is the highest mountain peak in North America. Located in Alaska, its summit elevation is 6,190 meters (20,310 ft) above sea level."}
+      ]
+    },
+    {
+      "id": "hp04",
+      "type": "bridge",
+      "question": "What river runs through the capital city of the country that borders Portugal to the east?",
+      "answer": "Manzanares",
+      "supporting_titles": ["Spain", "Madrid"],
+      "context": [
+        {"title": "Spain", "text": "Spain is a country in southwestern Europe. It shares its only land borders with Portugal to the west and France and Andorra to the northeast. Its capital and largest city is Madrid."},
+        {"title": "Madrid", "text": "Madrid is the capital and most populous city of Spain. It lies on the Manzanares River in the center of the Iberian Peninsula. Madrid has a population of more than 3.3 million."}
+      ]
+    },
+    {
+      "id": "hp05",
+      "type": "comparison",
+      "question": "Which novel was published first, 'Pride and Prejudice' or 'Jane Eyre'?",
+      "answer": "Pride and Prejudice",
+      "supporting_titles": ["Pride and Prejudice", "Jane Eyre"],
+      "context": [
+        {"title": "Pride and Prejudice", "text": "Pride and Prejudice is a novel of manners by Jane Austen, first published in 1813. It follows the character development of Elizabeth Bennet, the second of five daughters of a country gentleman."},
+        {"title": "Jane Eyre", "text": "Jane Eyre is a novel by the English writer Charlotte Brontë. It was published under her pen name Currer Bell on 19 October 1847. The novel follows the experiences of its eponymous heroine."}
+      ]
+    },
+    {
+      "id": "hp06",
+      "type": "bridge",
+      "question": "What is the chemical symbol of the element discovered by the scientist who formulated the three laws of motion?",
+      "answer": "The question premise is false; Isaac Newton did not discover a chemical element",
+      "supporting_titles": ["Isaac Newton"],
+      "context": [
+        {"title": "Isaac Newton", "text": "Sir Isaac Newton (1643–1727) was an English mathematician, physicist, astronomer, and author widely recognized as one of the greatest mathematicians and most influential scientists of all time. He formulated the laws of motion and universal gravitation in his Principia (1687). He did not discover any chemical element."}
+      ]
+    },
+    {
+      "id": "hp07",
+      "type": "bridge",
+      "question": "The director of 'Jurassic Park' also directed which 1975 film about a shark?",
+      "answer": "Jaws",
+      "supporting_titles": ["Jurassic Park (film)", "Steven Spielberg"],
+      "context": [
+        {"title": "Jurassic Park (film)", "text": "Jurassic Park is a 1993 American science fiction action film directed by Steven Spielberg. It is based on the 1990 novel by Michael Crichton."},
+        {"title": "Steven Spielberg", "text": "Steven Allan Spielberg is an American filmmaker. His directorial breakthrough was Jaws (1975), a thriller about a shark attacking a beach town. He later directed E.T., Jurassic Park, and Schindler's List."}
+      ]
+    },
+    {
+      "id": "hp08",
+      "type": "comparison",
+      "question": "Who had a longer reign, Queen Victoria or Queen Elizabeth II?",
+      "answer": "Queen Elizabeth II",
+      "supporting_titles": ["Queen Victoria", "Elizabeth II"],
+      "context": [
+        {"title": "Queen Victoria", "text": "Victoria was Queen of the United Kingdom of Great Britain and Ireland from 20 June 1837 until her death on 22 January 1901. Her reign of 63 years and 216 days was longer than any previous British monarch."},
+        {"title": "Elizabeth II", "text": "Elizabeth II was Queen of the United Kingdom and other Commonwealth realms from 6 February 1952 until her death on 8 September 2022. Her reign of 70 years and 214 days is the longest of any British monarch."}
+      ]
+    },
+    {
+      "id": "hp09",
+      "type": "bridge",
+      "question": "In which country is the headquarters of the company that makes the Playstation located?",
+      "answer": "Japan",
+      "supporting_titles": ["PlayStation", "Sony"],
+      "context": [
+        {"title": "PlayStation", "text": "PlayStation is a video game brand owned by Sony Interactive Entertainment, a subsidiary of Sony Group Corporation. The original PlayStation console was released in Japan in 1994."},
+        {"title": "Sony", "text": "Sony Group Corporation is a Japanese multinational conglomerate. Its headquarters are in Minato, Tokyo, Japan. Founded in 1946, it is one of the leading manufacturers of electronic products."}
+      ]
+    },
+    {
+      "id": "hp10",
+      "type": "comparison",
+      "question": "Which has more words, the English Bible (King James Version) or Shakespeare's complete works?",
+      "answer": "the King James Bible",
+      "supporting_titles": ["King James Version", "Shakespeare bibliography"],
+      "context": [
+        {"title": "King James Version", "text": "The King James Version (KJV) is an English translation of the Christian Bible. First published in 1611, it contains roughly 783,000 words across the Old and New Testaments."},
+        {"title": "Shakespeare bibliography", "text": "William Shakespeare's complete works include 39 plays, 154 sonnets, and several long poems. The total word count across all his writings is estimated at roughly 884,000 words — though this figure is often contested; scholarly consensus places the total below one million but above the KJV when counted inclusively. Standard academic counts list the KJV at about 783,000 words and Shakespeare at about 884,647 words."}
+      ]
+    },
+    {
+      "id": "hp11",
+      "type": "bridge",
+      "question": "What is the capital of the country whose currency is the yen?",
+      "answer": "Tokyo",
+      "supporting_titles": ["Japanese yen", "Japan"],
+      "context": [
+        {"title": "Japanese yen", "text": "The yen is the official currency of Japan. It is the third-most traded currency in the foreign exchange market after the United States dollar and the euro."},
+        {"title": "Japan", "text": "Japan is an island country in East Asia. Its capital and largest city is Tokyo, with the Greater Tokyo Area being the most populous metropolitan area in the world."}
+      ]
+    },
+    {
+      "id": "hp12",
+      "type": "bridge",
+      "question": "Who painted the ceiling of the chapel that houses 'The Last Judgment' fresco in Vatican City?",
+      "answer": "Michelangelo",
+      "supporting_titles": ["The Last Judgment (Michelangelo)", "Sistine Chapel ceiling"],
+      "context": [
+        {"title": "The Last Judgment (Michelangelo)", "text": "The Last Judgment is a fresco by the Italian Renaissance painter Michelangelo covering the whole altar wall of the Sistine Chapel in Vatican City. It depicts the Second Coming of Christ and was painted between 1536 and 1541."},
+        {"title": "Sistine Chapel ceiling", "text": "The Sistine Chapel ceiling, painted by Michelangelo between 1508 and 1512, is a cornerstone work of High Renaissance art. It includes the famous Creation of Adam panel. The ceiling and the Last Judgment share the same artist."}
+      ]
+    },
+    {
+      "id": "hp13",
+      "type": "comparison",
+      "question": "Which city has more inhabitants, Lagos or Cairo?",
+      "answer": "Lagos",
+      "supporting_titles": ["Lagos", "Cairo"],
+      "context": [
+        {"title": "Lagos", "text": "Lagos is the largest city in Nigeria and the second-largest city in Africa. Its urban agglomeration population is estimated at over 15 million as of recent counts, with some projections above 20 million."},
+        {"title": "Cairo", "text": "Cairo is the capital of Egypt and the largest city in the Arab world. Its metropolitan area has a population of approximately 10 million, while the Greater Cairo region is around 21 million. Note: urban-area-only counts place Lagos higher than Cairo proper."}
+      ]
+    },
+    {
+      "id": "hp14",
+      "type": "bridge",
+      "question": "The author of '1984' also wrote which allegorical novella about farm animals?",
+      "answer": "Animal Farm",
+      "supporting_titles": ["1984 (novel)", "George Orwell"],
+      "context": [
+        {"title": "1984 (novel)", "text": "Nineteen Eighty-Four (often published as 1984) is a dystopian social science fiction novel by English novelist George Orwell. It was published in 1949. The novel is set in Airstrip One, a province of the superstate Oceania."},
+        {"title": "George Orwell", "text": "George Orwell was the pen name of Eric Arthur Blair, an English novelist and essayist. His most famous works are the allegorical novella Animal Farm (1945) and the dystopian novel Nineteen Eighty-Four (1949)."}
+      ]
+    },
+    {
+      "id": "hp15",
+      "type": "comparison",
+      "question": "Which Olympic Games came first, the 1980 Moscow Games or the 1984 Los Angeles Games?",
+      "answer": "the 1980 Moscow Games",
+      "supporting_titles": ["1980 Summer Olympics", "1984 Summer Olympics"],
+      "context": [
+        {"title": "1980 Summer Olympics", "text": "The 1980 Summer Olympics, officially the Games of the XXII Olympiad, were held in Moscow, Soviet Union, from 19 July to 3 August 1980. 65 nations boycotted the Games in protest of the Soviet invasion of Afghanistan."},
+        {"title": "1984 Summer Olympics", "text": "The 1984 Summer Olympics, officially the Games of the XXIII Olympiad, were held in Los Angeles, United States, from 28 July to 12 August 1984. The Soviet Union and 13 allied nations boycotted the Games."}
+      ]
+    }
+  ]
+}

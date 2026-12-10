@@ -8,6 +8,7 @@ on the provided input payloads.
 """
 
 import asyncio
+import contextvars
 import logging
 import time
 from typing import Any, Literal, Callable, Awaitable
@@ -17,6 +18,36 @@ import aiohttp
 from config import settings
 
 logger = logging.getLogger(__name__)
+
+
+# ── Wiki-search tool context ────────────────────────────────────────────────
+#
+# For dataset-driven runs, each sample ships its own supporting paragraphs.
+# We scope those paragraphs per run using a ContextVar so the module-global
+# TOOL_REGISTRY still works — the agent calls ``search_wiki(title=...)``
+# and the tool returns paragraphs from whichever sample is currently in
+# flight on this task. A missing or empty context returns an empty result
+# rather than raising, so the model can self-correct.
+
+_WIKI_CONTEXT: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar(
+    "shadoweval_wiki_context",
+    default={},
+)
+
+
+def set_wiki_context(paragraphs: dict[str, str]) -> contextvars.Token:
+    """Install a paragraph lookup for the current run, keyed by lowercase title.
+
+    Returns a token the caller must pass to :func:`reset_wiki_context` to
+    tear the scope down — do this in a ``try/finally`` so a failed run
+    doesn't leak its paragraphs into the next one.
+    """
+    return _WIKI_CONTEXT.set({k.lower(): v for k, v in paragraphs.items()})
+
+
+def reset_wiki_context(token: contextvars.Token) -> None:
+    """Restore the wiki context to its prior scope."""
+    _WIKI_CONTEXT.reset(token)
 
 
 class ToolResult(BaseModel):
@@ -256,8 +287,95 @@ async def query_llm_inference(payload: dict[str, Any]) -> ToolResult:
         )
 
 
+async def search_wiki(payload: dict[str, Any]) -> ToolResult:
+    """Return a Wikipedia-style paragraph for a given title.
+
+    In dataset-driven evaluation mode, each benchmark sample installs its
+    own supporting paragraphs via :func:`set_wiki_context`. The tool looks
+    up the requested title (case-insensitive, with a fallback to partial
+    substring match so mild misspellings or shortened forms still work)
+    and returns the paragraph text. Outside a dataset run the context is
+    empty and the tool responds with a structured "no result" — a tool
+    error, not an exception, so the model can self-correct.
+
+    Args:
+        payload: Dictionary containing:
+            - 'title': str (required) — the article title to retrieve.
+
+    Returns:
+        ToolResult: ``output`` contains either ``paragraph`` + ``title_matched``
+        on success, or ``available_titles`` + ``error`` when no match exists.
+    """
+    start_time = time.perf_counter()
+    tool_name = "search_wiki"
+
+    await asyncio.sleep(0.02)
+
+    title = payload.get("title")
+    if not isinstance(title, str) or not title.strip():
+        execution_time = (time.perf_counter() - start_time) * 1000
+        return ToolResult(
+            tool_name=tool_name,
+            output={"error": "Missing required key: 'title'"},
+            status="error",
+            execution_time_ms=execution_time,
+        )
+
+    context = _WIKI_CONTEXT.get()
+    if not context:
+        execution_time = (time.perf_counter() - start_time) * 1000
+        return ToolResult(
+            tool_name=tool_name,
+            output={
+                "error": "No wiki context installed for this run.",
+                "available_titles": [],
+            },
+            status="error",
+            execution_time_ms=execution_time,
+        )
+
+    needle = title.strip().lower()
+    paragraph = context.get(needle)
+    matched_title = title if paragraph is not None else None
+
+    if paragraph is None:
+        # Forgiving fallback: substring match in either direction. HotpotQA
+        # questions often reference entities by partial names ("McKinley"
+        # for "Mount McKinley") so a rigid exact-match would penalize the
+        # agent for a reasonable lookup.
+        for stored_title, stored_text in context.items():
+            if needle in stored_title or stored_title in needle:
+                paragraph = stored_text
+                matched_title = stored_title
+                break
+
+    execution_time = (time.perf_counter() - start_time) * 1000
+
+    if paragraph is None:
+        return ToolResult(
+            tool_name=tool_name,
+            output={
+                "error": f"No article found for title {title!r}.",
+                "available_titles": sorted(context.keys()),
+            },
+            status="error",
+            execution_time_ms=execution_time,
+        )
+
+    return ToolResult(
+        tool_name=tool_name,
+        output={
+            "title_matched": matched_title,
+            "paragraph": paragraph,
+        },
+        status="success",
+        execution_time_ms=execution_time,
+    )
+
+
 TOOL_REGISTRY: dict[str, Callable[[dict[str, Any]], Awaitable[ToolResult]]] = {
     "query_database": query_database,
     "financial_calculator": financial_calculator,
     "query_llm": query_llm_inference,
+    "search_wiki": search_wiki,
 }
