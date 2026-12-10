@@ -5,6 +5,8 @@ import type {
   DashboardStats,
   CanaryStatus,
   CanaryResultEntry,
+  DatasetRun,
+  DatasetRunSummary,
 } from "../types";
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
@@ -160,6 +162,46 @@ class ApiClient {
     return this.request<CanaryResultEntry[]>("/api/v1/canary/run", {
       method: "POST",
       headers: { "X-Admin-Key": adminKey },
+    });
+  }
+
+  async listBenchmarks(): Promise<string[]> {
+    return this.request<string[]>("/api/v1/benchmarks");
+  }
+
+  async listDatasetRuns(limit = 25): Promise<DatasetRun[]> {
+    return this.request<DatasetRun[]>(`/api/v1/dataset-runs?limit=${limit}`);
+  }
+
+  async getLeaderboard(runId: string): Promise<DatasetRunSummary> {
+    return this.request<DatasetRunSummary>(
+      `/api/v1/leaderboard/${encodeURIComponent(runId)}`
+    );
+  }
+
+  async runDatasetBenchmark(params: {
+    benchmark: string;
+    n: number;
+    seed?: number;
+    models?: string[];
+  }): Promise<DatasetRunSummary> {
+    const adminKey = getAdminKey();
+    if (!adminKey) {
+      throw new ApiError(
+        401,
+        "/api/v1/evaluate/dataset",
+        "Admin key required. Open the admin panel to set it."
+      );
+    }
+    return this.request<DatasetRunSummary>("/api/v1/evaluate/dataset", {
+      method: "POST",
+      headers: { "X-Admin-Key": adminKey },
+      body: JSON.stringify({
+        benchmark: params.benchmark,
+        n: params.n,
+        seed: params.seed ?? 42,
+        models: params.models ?? [],
+      }),
     });
   }
 }

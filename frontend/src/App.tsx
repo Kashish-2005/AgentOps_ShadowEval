@@ -10,6 +10,7 @@ import { ToastContainer } from "./components/Toast";
 import { AdminKeyModal } from "./components/AdminKeyModal";
 import { CanaryStatusCard } from "./components/CanaryStatus";
 import { CompareModal } from "./components/CompareModal";
+import { LeaderboardPanel } from "./components/LeaderboardPanel";
 import type { ComparableRow } from "./utils/compare";
 import { useToast } from "./hooks/useToast";
 import { useTheme } from "./hooks/useTheme";
@@ -284,6 +285,17 @@ export default function App() {
             results={allRows}
             onDelete={handleDelete}
             onCompare={(a, b) => setComparePair({ a, b })}
+          />
+        </ErrorBoundary>
+
+        <ErrorBoundary>
+          <LeaderboardPanel
+            hasAdminKey={hasAdminKey}
+            onRequestAdmin={() => {
+              showToast("Admin key required to run benchmark", "warning");
+              setAdminOpen(true);
+            }}
+            onToast={showToast}
           />
         </ErrorBoundary>
       </main>

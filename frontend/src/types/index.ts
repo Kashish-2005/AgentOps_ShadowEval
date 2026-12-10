@@ -161,6 +161,52 @@ export interface CanaryStatus {
   last_results: CanaryResultEntry[];
 }
 
+export interface LeaderboardModel {
+  provider: string;
+  model: string;
+  display_name: string;
+}
+
+export interface LeaderboardRow {
+  model_display: string;
+  model: string;
+  provider: string;
+  samples: number;
+  avg_f1: number;
+  exact_matches: number;
+  exact_match_rate: number;
+  avg_latency_ms: number;
+  total_cost_usd: number;
+  total_tokens: number;
+  // null when no sample from this model had a parsed judge response.
+  // Keep the discriminant in the type so the UI can distinguish "no
+  // data" from "zero score" at compile time.
+  avg_judge_score: number | null;
+  judge_scored: number;
+  judge_total_cost_usd: number;
+}
+
+export interface DatasetRunSummary {
+  dataset_run_id: string;
+  benchmark: string;
+  n_samples: number;
+  seed: number;
+  models: LeaderboardModel[];
+  started_at: string;
+  completed_at: string;
+  leaderboard: LeaderboardRow[];
+}
+
+export interface DatasetRun {
+  id: string;
+  benchmark: string;
+  n_samples: number;
+  seed: number;
+  started_at: string;
+  completed_at: string | null;
+  models: LeaderboardModel[];
+}
+
 export type LiveEventType =
   | "hello"
   | "run.started"
