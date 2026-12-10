@@ -292,7 +292,13 @@ async def test_judge_is_skipped_by_default(
     enable_agent_mode: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """USE_JUDGE defaults to False: judge fields are zero / empty."""
+    """When USE_JUDGE is off the judge fields stay zero / empty.
+
+    Force the flag off explicitly — pydantic-settings reads .env at
+    import time, so a developer who has USE_JUDGE=True in their local
+    .env would otherwise see this test fail for unrelated reasons.
+    """
+    monkeypatch.setattr("traffic_engine.settings.USE_JUDGE", False)
     provider = ScriptedProvider([_final_response("Direct answer.")])
     _inject_provider(monkeypatch, provider)
     semaphore = asyncio.Semaphore(1)

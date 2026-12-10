@@ -67,19 +67,21 @@ class Settings(BaseSettings):
 
     # Groq Cloud — free tier at console.groq.com. Native tool calling,
     # OpenAI-compatible endpoint, fastest open-model inference available.
+    # Groq rotates its free-tier roster frequently; check `GET /openai/v1/models`
+    # with your key if either default below ever returns 404 on startup.
     GROQ_API_KEY: str = ""
-    GROQ_MODEL: str = "llama-3.3-70b-versatile"
+    GROQ_MODEL: str = "openai/gpt-oss-120b"
 
     # ── Dataset-driven leaderboard ────────────────────────────────────────
     # Model roster the /evaluate/dataset endpoint pits against each other on
     # the chosen benchmark. Each entry is "provider:model[:display_name]".
-    # All three default entries are on Groq's free tier so the demo can run
-    # without additional provider setup. Override via LEADERBOARD_MODELS in
-    # .env to add OpenAI / Anthropic / HuggingFace etc.
+    # Default is three Groq free-tier chat models with a meaningful size
+    # spread (120B / 27B / 20B) so the leaderboard shows real deltas.
+    # Override via LEADERBOARD_MODELS in .env to add OpenAI / Anthropic etc.
     LEADERBOARD_MODELS: list[str] = [
-        "groq:llama-3.3-70b-versatile:llama-3.3-70b",
-        "groq:llama-3.1-8b-instant:llama-3.1-8b",
-        "groq:gemma2-9b-it:gemma2-9b",
+        "groq:openai/gpt-oss-120b:gpt-oss-120b",
+        "groq:qwen/qwen3.8-27b:qwen3-27b",
+        "groq:openai/gpt-oss-20b:gpt-oss-20b",
     ]
     # Max samples a single /evaluate/dataset call can run. Bounded to keep
     # free-tier quota safe — 15 samples * 3 models * ~3 calls/run = ~135
