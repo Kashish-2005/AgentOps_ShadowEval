@@ -494,14 +494,25 @@ Baseline regression rule (canary):
 
 ## 13. Deployment topology
 
-- **Frontend** → Vercel (auto-deploy on `main`). `VITE_API_BASE_URL` points at
-  the backend.
-- **Backend** → Railway initially, migrating to Render (free tier) because the
-  Railway trial expired. On Render:
-  - `DB_PATH=/tmp/shadoweval.db` (no persistent disk on free).
-  - Env vars set in UI: all `OTEL_*`, `CANARY_*`, `USE_REAL_LLM`,
-    `HUGGINGFACE_API_KEY`, `HUGGINGFACE_MODEL`, `ADMIN_API_KEY`, `CORS_ORIGINS`.
+**Live:**
+- **Frontend** → https://agent-ops-shadow-eval.vercel.app/ (Vercel,
+  auto-deploy on `main`). `VITE_API_BASE_URL` points at the Render backend.
+- **Backend** → https://agentops-shadoweval.onrender.com (Render free
+  tier; migrated from Railway after the trial expired). On Render:
+  - `DB_PATH=/tmp/shadoweval.db` or a mounted persistent disk if provisioned.
+  - `APP_ENV=production` disables `/docs`, enables HSTS, refuses the
+    placeholder admin key on startup.
+  - Env vars set in UI: `GROQ_API_KEY`, `HUGGINGFACE_API_KEY`,
+    `HUGGINGFACE_MODEL`, `GROQ_MODEL`, `LEADERBOARD_MODELS`,
+    `USE_REAL_AGENT=True`, `USE_JUDGE=True`, `USE_REAL_LLM`, `ADMIN_API_KEY`,
+    `CORS_ORIGINS` (restricted to the Vercel origin), all `OTEL_*`
+    and `CANARY_*`.
 - **Prometheus / Jaeger** → run locally via compose for the demo.
+
+**Verify deployed (reviewer-friendly):**
+- `GET /health` → `{"status":"ok","db":"ok","environment":"production"}`
+- `GET /metrics` → Prometheus text with real counter values
+- Dashboard `/` → set admin key → run leaderboard → see F1 ranking live
 
 ---
 
@@ -550,6 +561,11 @@ These are honest constraints. If you're asked "what would you add?" use this lis
 ---
 
 ## 15. Questions you'll probably be asked — with answers
+
+> **Looking for the plain-English version?** See
+> [`INTERVIEW_PREP.md`](INTERVIEW_PREP.md) — same ground covered in simple
+> language with a cheat-sheet of memorizable numbers at the end. This
+> section below keeps the dense, technical answers for a deeper reviewer.
 
 ### "Why personas instead of a golden dataset?"
 Golden datasets grade accuracy on a single distribution. Personas are a

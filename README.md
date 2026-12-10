@@ -13,9 +13,17 @@ and validates real LLM responses via HuggingFace inference.
 
 ## Live Demo
 
-- **Frontend:** https://agent-ops-shadow-eval.vercel.app/
-- **Backend API:** https://agentopsshadoweval-production.up.railway.app
-- **API Docs:** https://agentopsshadoweval-production.up.railway.app/docs
+- **Dashboard:** https://agent-ops-shadow-eval.vercel.app/
+- **Backend API:** https://agentops-shadoweval.onrender.com
+- **API Docs:** https://agentops-shadoweval.onrender.com/docs
+- **Health check:** https://agentops-shadoweval.onrender.com/health
+- **Prometheus metrics:** https://agentops-shadoweval.onrender.com/metrics
+
+> **Reviewers:** open the dashboard, scroll to the **Model Leaderboard** panel,
+> and you'll see live F1 / exact-match / cost / judge-score comparisons across
+> three Groq models on a multi-hop QA benchmark. See
+> [INTERVIEW_PREP.md](INTERVIEW_PREP.md) for a plain-English feature tour and
+> interview-ready Q&A.
 
 ---
 
@@ -101,7 +109,7 @@ CSS with custom properties.
 **Infrastructure:** Docker (multi-stage, non-root, read-only rootfs),
 Docker Compose, GitHub Actions CI (pytest + typecheck + pip-audit +
 npm audit + CodeQL + docker smoke test + PR evaluation gate), Prometheus,
-Vercel (frontend), Render / Railway (backend).
+Vercel (frontend), Render (backend).
 
 ---
 
@@ -274,12 +282,19 @@ AgentOps-ShadowEval/
 
 ## Deployment
 
-**Backend** deployed on Railway with SQLite persisted to a mounted `/data`
-volume. Environment variables managed through Railway's dashboard including
-`HUGGINGFACE_API_KEY`, `USE_REAL_LLM`, and `HUGGINGFACE_MODEL`.
+**Backend** deployed on **Render**
+([`agentops-shadoweval.onrender.com`](https://agentops-shadoweval.onrender.com))
+with SQLite on a mounted disk. Environment variables managed through Render's
+dashboard: `GROQ_API_KEY`, `HUGGINGFACE_API_KEY`, `USE_REAL_AGENT=True`,
+`USE_JUDGE=True`, `USE_REAL_LLM`, `HUGGINGFACE_MODEL`, `GROQ_MODEL`,
+`LEADERBOARD_MODELS`, and `ADMIN_API_KEY`. `APP_ENV=production` disables
+`/docs`, enables HSTS, and refuses the placeholder admin key on startup.
 
-**Frontend** deployed on Vercel with automatic deploys on every push to main.
-`VITE_API_BASE_URL` points to the Railway backend URL.
+**Frontend** deployed on **Vercel**
+([`agent-ops-shadow-eval.vercel.app`](https://agent-ops-shadow-eval.vercel.app/))
+with automatic deploys on every push to main. `VITE_API_BASE_URL` points to
+the Render backend URL. CORS is restricted to the Vercel origin via the
+backend's `CORS_ORIGINS` env var.
 
 **CI/CD** via GitHub Actions runs on every push to main and every pull request:
 
@@ -564,7 +579,7 @@ hallucination risk, verdict). On a hard regression the check fails.
 
 Set the following in **Repository settings → Secrets and variables → Actions**:
 
-- `vars.SHADOWEVAL_API_URL` — URL of the deployed backend (e.g. the Railway URL).
+- `vars.SHADOWEVAL_API_URL` — URL of the deployed backend (e.g. `https://agentops-shadoweval.onrender.com`).
 - `vars.SHADOWEVAL_PERSONAS` — optional, comma-separated. Defaults to
   `power_user,skeptical_auditor`.
 - `vars.SHADOWEVAL_FAIL_ON_REGRESSION` — set to `true` to block merges on
