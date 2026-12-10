@@ -27,6 +27,7 @@ import logging
 import re
 import uuid
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import aiohttp
@@ -426,25 +427,60 @@ async def _post_json(
 # ── Factory ─────────────────────────────────────────────────────────────────
 
 
-def get_provider(preferred: str | None = None) -> LLMProvider:
+def get_provider(
+    preferred: str | None = None,
+    model: str | None = None,
+) -> LLMProvider:
     """Resolve a provider from settings or an explicit override.
 
-    Raises :class:`ProviderError` with an operator-friendly message when the
-    requested provider is missing its API key, so callers can surface a 503
-    cleanly instead of a cryptic traceback.
+    Args:
+        preferred: Provider name — "groq" / "huggingface" (aliased "hf").
+            Defaults to :attr:`config.Settings.LLM_PROVIDER`.
+        model: Optional model id override. When None, the provider's
+            configured default is used. The leaderboard runner uses this
+            to swap models within a single provider across samples.
+
+    Raises:
+        :class:`ProviderError` with an operator-friendly message when the
+        requested provider is missing its API key, so callers can surface
+        a 503 cleanly instead of a cryptic traceback.
     """
     name = (preferred or settings.LLM_PROVIDER).lower().strip()
     if name == "groq":
         return GroqProvider(
             api_key=settings.GROQ_API_KEY,
-            model=settings.GROQ_MODEL,
+            model=model or settings.GROQ_MODEL,
         )
     if name in ("huggingface", "hf"):
-        model = settings.HUGGINGFACE_AGENT_MODEL or settings.HUGGINGFACE_MODEL
+        default_model = settings.HUGGINGFACE_AGENT_MODEL or settings.HUGGINGFACE_MODEL
         return HuggingFaceProvider(
             api_key=settings.HUGGINGFACE_API_KEY,
-            model=model,
+            model=model or default_model,
         )
     raise ProviderError(
         f"Unknown LLM_PROVIDER {name!r}; expected one of: groq, huggingface"
     )
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """A provider+model pair used by the leaderboard runner.
+
+    ``display_name`` is what the UI leaderboard shows; keep it short.
+    """
+
+    provider: str
+    model: str
+    display_name: str = ""
+
+    def resolved_display(self) -> str:
+        return self.display_name or self.model
+
+
+def build_provider(spec: ModelSpec) -> LLMProvider:
+    """Build an :class:`LLMProvider` from a :class:`ModelSpec`.
+
+    Thin wrapper around :func:`get_provider` so leaderboard code can pass
+    around a single opaque "pick this model" object instead of two strings.
+    """
+    return get_provider(preferred=spec.provider, model=spec.model)

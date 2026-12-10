@@ -70,6 +70,26 @@ class Settings(BaseSettings):
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "llama-3.3-70b-versatile"
 
+    # ── Dataset-driven leaderboard ────────────────────────────────────────
+    # Model roster the /evaluate/dataset endpoint pits against each other on
+    # the chosen benchmark. Each entry is "provider:model[:display_name]".
+    # All three default entries are on Groq's free tier so the demo can run
+    # without additional provider setup. Override via LEADERBOARD_MODELS in
+    # .env to add OpenAI / Anthropic / HuggingFace etc.
+    LEADERBOARD_MODELS: list[str] = [
+        "groq:llama-3.3-70b-versatile:llama-3.3-70b",
+        "groq:llama-3.1-8b-instant:llama-3.1-8b",
+        "groq:gemma2-9b-it:gemma2-9b",
+    ]
+    # Max samples a single /evaluate/dataset call can run. Bounded to keep
+    # free-tier quota safe — 15 samples * 3 models * ~3 calls/run = ~135
+    # provider calls per leaderboard pass.
+    DATASET_MAX_SAMPLES: int = 25
+    # How many samples run in parallel per model. Keep low: the agent loop
+    # inside each sample already parallelizes nothing, and provider rate
+    # limits bite fast with too many concurrent requests.
+    DATASET_CONCURRENCY: int = 2
+
     ADMIN_API_KEY: str = "change-this-in-production"
 
     # ── Canary / Regression detection ─────────────────────────────────────

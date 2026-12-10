@@ -26,10 +26,12 @@ from llm_providers import (
     GroqProvider,
     HuggingFaceProvider,
     LLMProvider,
+    ModelSpec,
     ProviderError,
     ToolCall,
     _message_to_openai,
     _parse_openai_response,
+    build_provider,
     get_provider,
 )
 
@@ -372,3 +374,63 @@ class TestGetProvider:
         monkeypatch.setattr("llm_providers.settings.GROQ_API_KEY", "sk-override")
         provider = get_provider("groq")
         assert isinstance(provider, GroqProvider)
+
+    def test_model_override_wins_over_settings_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Explicit `model=` beats settings.GROQ_MODEL, so the leaderboard
+        runner can swap models within one provider without mutating globals."""
+        monkeypatch.setattr("llm_providers.settings.GROQ_API_KEY", "sk-test")
+        monkeypatch.setattr(
+            "llm_providers.settings.GROQ_MODEL", "llama-3.3-70b-versatile"
+        )
+        provider = get_provider("groq", model="llama-3.1-8b-instant")
+        assert isinstance(provider, GroqProvider)
+        assert provider.model == "llama-3.1-8b-instant"
+
+    def test_model_override_falls_back_to_settings_when_none(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("llm_providers.settings.GROQ_API_KEY", "sk-test")
+        monkeypatch.setattr("llm_providers.settings.GROQ_MODEL", "default-model")
+        provider = get_provider("groq", model=None)
+        assert isinstance(provider, GroqProvider)
+        assert provider.model == "default-model"
+
+    def test_hf_model_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("llm_providers.settings.HUGGINGFACE_API_KEY", "")
+        monkeypatch.setattr(
+            "llm_providers.settings.HUGGINGFACE_AGENT_MODEL", "default-hf-model"
+        )
+        provider = get_provider("hf", model="meta-llama/Llama-3-8B-Instruct")
+        assert isinstance(provider, HuggingFaceProvider)
+        assert provider.model == "meta-llama/Llama-3-8B-Instruct"
+
+
+class TestModelSpec:
+    def test_resolved_display_prefers_explicit(self) -> None:
+        spec = ModelSpec(
+            provider="groq", model="llama-3.3-70b-versatile", display_name="llama-70b"
+        )
+        assert spec.resolved_display() == "llama-70b"
+
+    def test_resolved_display_falls_back_to_model(self) -> None:
+        spec = ModelSpec(provider="groq", model="llama-3.3-70b-versatile")
+        assert spec.resolved_display() == "llama-3.3-70b-versatile"
+
+    def test_build_provider_from_spec(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("llm_providers.settings.GROQ_API_KEY", "sk-test")
+        spec = ModelSpec(provider="groq", model="llama-3.1-8b-instant")
+        provider = build_provider(spec)
+        assert isinstance(provider, GroqProvider)
+        assert provider.model == "llama-3.1-8b-instant"
+
+    def test_spec_is_immutable(self) -> None:
+        """frozen=True ensures no accidental in-flight mutation during a
+        leaderboard run — the spec is the source of truth across many
+        async hops."""
+        spec = ModelSpec(provider="groq", model="x")
+        with pytest.raises(Exception):
+            spec.model = "y"  # type: ignore[misc]
